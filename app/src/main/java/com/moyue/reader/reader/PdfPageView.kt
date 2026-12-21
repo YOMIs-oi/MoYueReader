@@ -3,6 +3,8 @@ package com.moyue.reader.reader
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.AttributeSet
@@ -13,7 +15,11 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 /**
- * 继承 ImageZoomView，支持 PDF 双指缩放、拖动查看，同时内置页面 Bitmap LRU 缓存与下一页预渲染。
+ * 继承 ImageZoomView：
+ * 1. 支持 PDF 双指缩放与拖动查看；
+ * 2. 默认按 1.15x 屏幕尺寸快速渲染（单页约 5-6MB，24MB LRU 可稳存 3-4 页），放大 > 1.6x 时自动按需重绘高清大图；
+ * 3. 前后双向预渲染（index + 1 与 index - 1），正反翻页均零等待；
+ * 4. 支持柔和夜间反色护眼滤镜。
  */
 class PdfPageView @JvmOverloads constructor(
     context: Context,
@@ -34,6 +40,8 @@ class PdfPageView @JvmOverloads constructor(
     private var pageIndex = 0
     private var lastRenderW = 0
     private var lastRenderH = 0
+    private var hiResRenderedPage = -1
+
     var pageCount: Int = 0
         private set
     var onPageRendered: ((Int) -> Unit)? = null
@@ -44,12 +52,21 @@ class PdfPageView @JvmOverloads constructor(
             canvasColor = value
             invalidate()
         }
+    var nightInvert: Boolean = false
+        set(value) {
+            field = value
+            setBitmapColorFilter(if (value) SOFT_INVERT_FILTER else null)
+        }
 
     init {
         fitMode = FitMode.CENTER
         canvasColor = pageBackground
-        // 单击留给九宫格翻页，缩放使用双指手势。
         doubleTapZoomEnabled = false
+        onZoomChanged = { ratio ->
+            if (ratio >= 1.6f && hiResRenderedPage != pageIndex && renderer != null && width > 0 && height > 0) {
+                requestHiResUpgrade(pageIndex, width, height)
+            }
+        }
     }
 
     fun open(file: File, initialPage: Int = 0): Boolean {
@@ -73,6 +90,7 @@ class PdfPageView @JvmOverloads constructor(
     fun showPage(index: Int) {
         if (renderer == null) return
         pageIndex = index.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+        hiResRenderedPage = -1
         onPageChanged?.invoke(pageIndex)
         requestRender()
     }
@@ -85,13 +103,15 @@ class PdfPageView @JvmOverloads constructor(
         return runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
     }
 
-    private fun renderBitmapLocked(index: Int, viewWidth: Int, viewHeight: Int): Bitmap? {
+    private fun renderBitmapLocked(index: Int, viewWidth: Int, viewHeight: Int, scaleFactor: Float): Bitmap? {
         val r = renderer ?: return null
         if (index !in 0 until r.pageCount) return null
         return r.openPage(index).use { page ->
             if (page.width <= 0 || page.height <= 0) return@use null
-            val maxW = min((viewWidth * 1.8f).toInt(), 2000).coerceAtLeast(viewWidth)
-            val maxH = min((viewHeight * 1.8f).toInt(), 2800).coerceAtLeast(viewHeight)
+            val capW = if (scaleFactor > 1.5f) 2200 else 1440
+            val capH = if (scaleFactor > 1.5f) 3000 else 2048
+            val maxW = min((viewWidth * scaleFactor).toInt(), capW).coerceAtLeast(viewWidth)
+            val maxH = min((viewHeight * scaleFactor).toInt(), capH).coerceAtLeast(viewHeight)
             var targetW = maxW
             var targetH = (targetW * page.height.toFloat() / page.width.toFloat()).toInt()
             if (targetH > maxH) {
@@ -104,6 +124,26 @@ class PdfPageView @JvmOverloads constructor(
             bmp.eraseColor(Color.WHITE)
             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
             bmp
+        }
+    }
+
+    private fun requestHiResUpgrade(index: Int, viewWidth: Int, viewHeight: Int) {
+        hiResRenderedPage = index
+        val gen = generation.get()
+        executor.execute {
+            val hi = runCatching {
+                synchronized(this) {
+                    if (generation.get() != gen || pageIndex != index) return@runCatching null
+                    renderBitmapLocked(index, viewWidth, viewHeight, 2.0f)
+                }
+            }.getOrNull() ?: return@execute
+            post {
+                if (generation.get() == gen && pageIndex == index) {
+                    pageCache.put(index, hi)
+                    swapBitmapPreservingTransform(hi)
+                    canvasColor = pageBackground
+                }
+            }
         }
     }
 
@@ -122,7 +162,11 @@ class PdfPageView @JvmOverloads constructor(
             setImageBitmap(cached)
             canvasColor = pageBackground
             onPageRendered?.invoke(index)
-            prefetchNext(index, viewWidth, viewHeight, generation.incrementAndGet())
+            val gen = generation.incrementAndGet()
+            executor.execute {
+                prefetchSync(index + 1, viewWidth, viewHeight, gen)
+                prefetchSync(index - 1, viewWidth, viewHeight, gen)
+            }
             return
         }
 
@@ -131,7 +175,7 @@ class PdfPageView @JvmOverloads constructor(
             val result = runCatching {
                 synchronized(this) {
                     if (generation.get() != generationAtRequest) return@runCatching null
-                    renderBitmapLocked(index, viewWidth, viewHeight)
+                    renderBitmapLocked(index, viewWidth, viewHeight, 1.15f)
                 }
             }.getOrNull()
             if (result != null) {
@@ -144,26 +188,19 @@ class PdfPageView @JvmOverloads constructor(
                 if (result != null) onPageRendered?.invoke(index)
             }
             if (result != null && generation.get() == generationAtRequest) {
-                prefetchNextSync(index + 1, viewWidth, viewHeight, generationAtRequest)
+                prefetchSync(index + 1, viewWidth, viewHeight, generationAtRequest)
+                prefetchSync(index - 1, viewWidth, viewHeight, generationAtRequest)
             }
         }
     }
 
-    private fun prefetchNext(current: Int, viewWidth: Int, viewHeight: Int, gen: Int) {
-        val next = current + 1
-        if (next >= pageCount || pageCache.get(next) != null) return
-        executor.execute {
-            prefetchNextSync(next, viewWidth, viewHeight, gen)
-        }
-    }
-
-    private fun prefetchNextSync(next: Int, viewWidth: Int, viewHeight: Int, gen: Int) {
-        if (next !in 0 until pageCount || pageCache.get(next) != null) return
+    private fun prefetchSync(target: Int, viewWidth: Int, viewHeight: Int, gen: Int) {
+        if (target !in 0 until pageCount || pageCache.get(target) != null) return
         runCatching {
             synchronized(this) {
                 if (generation.get() != gen) return
-                val bmp = renderBitmapLocked(next, viewWidth, viewHeight)
-                if (bmp != null) pageCache.put(next, bmp)
+                val bmp = renderBitmapLocked(target, viewWidth, viewHeight, 1.15f)
+                if (bmp != null) pageCache.put(target, bmp)
             }
         }
     }
@@ -177,6 +214,7 @@ class PdfPageView @JvmOverloads constructor(
 
     fun close() {
         generation.incrementAndGet()
+        hiResRenderedPage = -1
         clearImage()
         pageCache.evictAll()
         synchronized(this) {
@@ -192,5 +230,19 @@ class PdfPageView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         close()
+    }
+
+    companion object {
+        // 柔和夜间反色矩阵：将纯白底映射为深灰炭黑，纯黑字映射为柔和暖灰白，减少刺眼眩光。
+        private val SOFT_INVERT_FILTER = ColorMatrixColorFilter(
+            ColorMatrix(
+                floatArrayOf(
+                    -0.82f, 0f, 0f, 0f, 224f,
+                    0f, -0.82f, 0f, 0f, 220f,
+                    0f, 0f, -0.80f, 0f, 212f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+        )
     }
 }

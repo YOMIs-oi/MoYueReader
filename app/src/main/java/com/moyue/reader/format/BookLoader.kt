@@ -159,8 +159,9 @@ object TxtParser {
         if (chapters.isEmpty()) chapters.add(makeChapter("正文", text, showHeading = false))
 
         val merged = mergeVolumeContext(chapters)
+        val safeChapters = ChapterSplitter.splitOversizedPlain(merged, maxChars = 25000)
         chapters.clear()
-        chapters.addAll(merged)
+        chapters.addAll(safeChapters)
 
         val toc = chapters.mapIndexed { index, ch ->
             TocItem(ch.title, index, level = 0)
@@ -241,5 +242,48 @@ object TxtParser {
         val gb = runCatching { String(bytes, Charset.forName("GB18030")) }.getOrNull()
         if (gb != null && gb.isNotBlank()) return gb
         return String(bytes, Charsets.UTF_8)
+    }
+}
+
+/**
+ * 超大章节自动切分器：防止个别无分章或合集 TXT/MOBI 单章超过数十万字导致排版卡顿。
+ */
+object ChapterSplitter {
+    fun splitOversizedPlain(chapters: List<Chapter>, maxChars: Int = 25000): List<Chapter> {
+        if (chapters.none { it.text.length > maxChars }) return chapters
+        val out = ArrayList<Chapter>(chapters.size + 8)
+        for (ch in chapters) {
+            if (ch.text.length <= maxChars) {
+                out.add(ch)
+                continue
+            }
+            val lines = ch.text.split('\n')
+            val chunks = mutableListOf<String>()
+            val current = StringBuilder()
+            for (line in lines) {
+                if (current.length > 0 && current.length + line.length + 1 > maxChars) {
+                    chunks.add(current.toString().trim())
+                    current.setLength(0)
+                }
+                if (current.isNotEmpty()) current.append('\n')
+                current.append(line)
+            }
+            if (current.isNotBlank()) chunks.add(current.toString().trim())
+            if (chunks.size <= 1) {
+                out.add(ch)
+            } else {
+                chunks.forEachIndexed { idx, body ->
+                    val partTitle = if (idx == 0) ch.title else "${ch.title} (${idx + 1})"
+                    val html = buildString {
+                        if (idx == 0 && ch.html.contains("chapter-title")) {
+                            append("<h2 class=\"chapter-title\">").append(HtmlUtil.escape(ch.title)).append("</h2>\n")
+                        }
+                        append(HtmlUtil.paragraphsToHtml(body))
+                    }
+                    out.add(Chapter(title = partTitle, html = html, text = body, href = ch.href, anchor = ch.anchor))
+                }
+            }
+        }
+        return out
     }
 }

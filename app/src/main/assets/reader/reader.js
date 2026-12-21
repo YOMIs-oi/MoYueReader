@@ -18,6 +18,8 @@
   var anchorCache = new Map();
   var relayoutTimer = null;
   var lastInfo = '';
+  var prefetched = Object.create(null);
+  var customFontUrl = '';
 
   function clamp(n, lo, hi) {
     return Math.max(lo, Math.min(hi, n));
@@ -37,17 +39,43 @@
           else fn(args[0], args[1]);
         }
       }
-    } catch (e) {
-      // Optional outside Android WebView.
-    }
+    } catch (e) {}
   }
 
   function setVar(name, value) {
     document.documentElement.style.setProperty(name, value);
   }
 
+  function setBaseUrl(url) {
+    if (!url) return;
+    var base = document.querySelector('base');
+    if (!base) {
+      base = document.createElement('base');
+      document.head.appendChild(base);
+    }
+    base.setAttribute('href', url);
+  }
+
+  function ensureCustomFont(url) {
+    url = url || '';
+    if (url === customFontUrl) return;
+    customFontUrl = url;
+    var el = document.getElementById('custom-font-style');
+    if (!url) {
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+      return;
+    }
+    if (!el) {
+      el = document.createElement('style');
+      el.id = 'custom-font-style';
+      document.head.appendChild(el);
+    }
+    el.textContent = '@font-face { font-family: "MoYueCustom"; src: url("' + url + '"); font-display: swap; }';
+  }
+
   function applyStyle(c) {
     cfg = c || cfg;
+    ensureCustomFont(cfg.customFontUrl || '');
     setVar('--mh', (cfg.marginH || 22) + 'px');
     setVar('--mv', (cfg.marginV || 26) + 'px');
     setVar('--fs', (cfg.fontSize || 19) + 'px');
@@ -56,7 +84,10 @@
     setVar('--fg', cfg.textColor || '#332d25');
     setVar('--bg', cfg.backgroundColor || '#f4ead6');
     setVar('--accent', cfg.accent || '#8a6a45');
-    setVar('--font', cfg.fontFamily === 'sans' ? 'sans-serif' : 'serif');
+    var fontStack = cfg.fontFamily === 'sans'
+      ? 'sans-serif'
+      : (cfg.fontFamily === 'custom' && customFontUrl ? '"MoYueCustom", serif' : 'serif');
+    setVar('--font', fontStack);
     setVar('--imgw', (cfg.imageScale || 100) + '%');
     document.body.classList.toggle('no-justify', !cfg.justify);
     document.body.classList.toggle('no-anim', !cfg.animate);
@@ -171,7 +202,6 @@
       anchorCache.set(current, result);
       return result;
     }
-    // Fallback for pages starting with an image or spacer (fast since DOM only holds 1 chapter).
     var walker = document.createTreeWalker(chapterEl, NodeFilter.SHOW_TEXT, null);
     var node;
     while ((node = walker.nextNode())) {
@@ -332,13 +362,27 @@
 
   function setNotes(list) {
     notes = list || [];
+    prefetched = Object.create(null);
     clearNotes();
     applyNotes();
+  }
+
+  function prefetchChapter(payload) {
+    if (!payload || payload.chapterIndex == null) return;
+    var idx = payload.chapterIndex | 0;
+    // Keep only neighbors around the current chapter to bound memory.
+    var keys = Object.keys(prefetched);
+    for (var i = 0; i < keys.length; i++) {
+      var k = parseInt(keys[i], 10);
+      if (Math.abs(k - chapterIndex) > 1 && k !== idx) delete prefetched[k];
+    }
+    prefetched[idx] = payload;
   }
 
   function loadChapter(payload) {
     try {
       pendingPageRestore = -1;
+      if (payload.baseUrl) setBaseUrl(payload.baseUrl);
       chapterIndex = payload.chapterIndex | 0;
       chapterTitle = payload.title || ('第 ' + (chapterIndex + 1) + ' 章');
       if (payload.style) applyStyle(payload.style);
@@ -397,12 +441,32 @@
     }
   }
 
+  function clear() {
+    ready = false;
+    chapterEl = null;
+    bookEl.innerHTML = '';
+    notes = [];
+    anchorCache.clear();
+    prefetched = Object.create(null);
+    lastInfo = '';
+    pendingPageRestore = -1;
+    keyboardOpen = false;
+  }
+
   function nextPage() {
     pendingPageRestore = -1;
     if (current < chapterPages - 1) {
       showPage(current + 1, true);
     } else {
-      bridge('onChapterBoundary', 1);
+      var nextPayload = prefetched[chapterIndex + 1];
+      if (nextPayload) {
+        delete prefetched[chapterIndex + 1];
+        nextPayload.style = cfg;
+        nextPayload.target = { page: 0 };
+        loadChapter(nextPayload);
+      } else {
+        bridge('onChapterBoundary', 1);
+      }
     }
   }
 
@@ -411,7 +475,15 @@
     if (current > 0) {
       showPage(current - 1, true);
     } else {
-      bridge('onChapterBoundary', -1);
+      var prevPayload = prefetched[chapterIndex - 1];
+      if (prevPayload) {
+        delete prefetched[chapterIndex - 1];
+        prevPayload.style = cfg;
+        prevPayload.target = { page: -1 };
+        loadChapter(prevPayload);
+      } else {
+        bridge('onChapterBoundary', -1);
+      }
     }
   }
 
@@ -545,6 +617,10 @@
     });
   }
 
+  if (document.fonts && document.fonts.addEventListener) {
+    document.fonts.addEventListener('loadingdone', scheduleRelayout);
+  }
+
   window.addEventListener('resize', function () {
     if (keyboardOpen || !ready) return;
     scheduleRelayout();
@@ -566,7 +642,6 @@
     }
   }, true);
 
-  // 注释/目录内链长按跳转，单击留给九宫格翻页。
   var linkPressTimer = null;
   var linkPressTarget = null;
   var linkPressX = 0;
@@ -605,7 +680,6 @@
   document.addEventListener('touchend', clearLinkPress, { passive: true });
   document.addEventListener('touchcancel', clearLinkPress, { passive: true });
 
-  // 插图长按查看，单击留给九宫格翻页。
   var imagePressTimer = null;
   var imagePressTarget = null;
   var imagePressX = 0;
@@ -662,6 +736,9 @@
 
   window.Reader = {
     loadChapter: loadChapter,
+    prefetchChapter: prefetchChapter,
+    clear: clear,
+    setBaseUrl: setBaseUrl,
     nextPage: nextPage,
     prevPage: prevPage,
     goToLocalPage: goToLocalPage,

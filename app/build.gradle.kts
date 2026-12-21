@@ -11,8 +11,8 @@ android {
         applicationId = "com.moyue.reader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 81
-        versionName = "1.3.3"
+        versionCode = 82
+        versionName = "1.4.0"
         vectorDrawables { useSupportLibrary = true }
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

@@ -1,22 +1,20 @@
 package com.moyue.reader.reader
 
 import android.content.Context
+import android.net.Uri
 import com.google.gson.Gson
 import com.moyue.reader.data.Chapter
 import com.moyue.reader.data.Note
 import com.moyue.reader.data.Progress
 import com.moyue.reader.data.ReaderSettings
 import org.json.JSONObject
+import java.io.File
 
 object ReaderAssets {
     private val gson = Gson()
     @Volatile
     private var cachedShellTemplate: String? = null
 
-    /**
-     * 生成轻量单章阅读壳 HTML（不含任何书籍正文，仅 ~18 KB）。
-     * 模板首次读取后常驻内存，打开书籍无需再写盘生成几 MB 的整本 HTML。
-     */
     fun buildShellHtml(context: Context, bookId: String): String {
         val template = cachedShellTemplate ?: synchronized(this) {
             cachedShellTemplate ?: run {
@@ -28,13 +26,13 @@ object ReaderAssets {
                     .also { cachedShellTemplate = it }
             }
         }
-        return template.replace("__BASE_URL__", "https://appassets.androidplatform.net/book/$bookId/")
+        val base = if (bookId.isBlank()) "https://appassets.androidplatform.net/book/"
+        else "https://appassets.androidplatform.net/book/$bookId/"
+        return template.replace("__BASE_URL__", base)
     }
 
-    /**
-     * 构造传给 JS Reader.loadChapter(payload) 的 JSON 参数。
-     */
     fun chapterPayloadJson(
+        bookId: String,
         chapterIndex: Int,
         title: String,
         html: String,
@@ -53,6 +51,7 @@ object ReaderAssets {
             target["offset"] = targetOffset
         }
         val payload = mapOf(
+            "baseUrl" to "https://appassets.androidplatform.net/book/$bookId/",
             "chapterIndex" to chapterIndex,
             "title" to title,
             "html" to html,
@@ -72,15 +71,18 @@ object ReaderAssets {
 
     fun buildHtml(
         context: Context,
-        chapters: List<Chapter>,
-        settings: ReaderSettings,
-        notes: List<Note>,
-        progress: Progress,
+        @Suppress("UNUSED_PARAMETER") chapters: List<Chapter>,
+        @Suppress("UNUSED_PARAMETER") settings: ReaderSettings,
+        @Suppress("UNUSED_PARAMETER") notes: List<Note>,
+        @Suppress("UNUSED_PARAMETER") progress: Progress,
         baseUrl: String = ""
     ): String = buildShellHtml(context, baseUrl)
 
-    fun buildStandaloneHtml(context: Context, bookId: String, chapters: List<Chapter>): String =
-        buildShellHtml(context, bookId)
+    fun buildStandaloneHtml(
+        context: Context,
+        bookId: String,
+        @Suppress("UNUSED_PARAMETER") chapters: List<Chapter>
+    ): String = buildShellHtml(context, bookId)
 
     fun styleJson(settings: ReaderSettings): String = configJson(settings)
 
@@ -93,6 +95,14 @@ object ReaderAssets {
         )
     }).replace("</", "<\\/")
 
+    private fun customFontUrl(settings: ReaderSettings): String {
+        val path = settings.customFontPath
+        if (path.isBlank()) return ""
+        val f = File(path)
+        if (!f.isFile) return ""
+        return "https://appassets.androidplatform.net/fonts/${Uri.encode(f.name)}"
+    }
+
     private fun styleMap(settings: ReaderSettings): Map<String, Any> {
         val theme = com.moyue.reader.data.ReaderThemes.get(settings.themeId)
         return mapOf(
@@ -103,6 +113,7 @@ object ReaderAssets {
             "marginH" to settings.marginH,
             "marginV" to settings.marginV,
             "fontFamily" to settings.fontFamily,
+            "customFontUrl" to customFontUrl(settings),
             "textColor" to settings.textColor,
             "backgroundColor" to settings.backgroundColor,
             "accent" to theme.accent,
@@ -123,6 +134,7 @@ object ReaderAssets {
         obj.put("marginH", settings.marginH)
         obj.put("marginV", settings.marginV)
         obj.put("fontFamily", settings.fontFamily)
+        obj.put("customFontUrl", customFontUrl(settings))
         obj.put("textColor", settings.textColor)
         obj.put("backgroundColor", settings.backgroundColor)
         obj.put("accent", theme.accent)

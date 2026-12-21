@@ -138,7 +138,14 @@ data class ReaderSettings(
     var tapActions: MutableList<String> = defaultTaps(),
     var tapZoneEnabled: Boolean = true,
     var swipePageTurn: Boolean = true,
-    var volumeKeyPageTurn: Boolean = false
+    var volumeKeyPageTurn: Boolean = false,
+    var showFooterInfo: Boolean = true,
+    var pdfNightInvert: Boolean = false,
+    var customFontPath: String = "",
+    var customFontName: String = "",
+    var shelfSort: String = "recent",
+    var shelfViewMode: String = "grid",
+    var appThemeMode: String = "system"
 ) {
     companion object {
         fun defaultTaps(): MutableList<String> = mutableListOf(

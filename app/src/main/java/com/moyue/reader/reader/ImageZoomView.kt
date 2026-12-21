@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -22,6 +24,7 @@ open class ImageZoomView @JvmOverloads constructor(
     enum class FitMode { WIDTH, CENTER }
 
     private val drawMatrix = Matrix()
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private var bitmap: Bitmap? = null
     private var baseScale = 1f
     private var scale = 1f
@@ -38,6 +41,14 @@ open class ImageZoomView @JvmOverloads constructor(
     var canvasColor: Int = Color.BLACK
     var doubleTapZoomEnabled: Boolean = true
     var onTapOutsideImage: (() -> Unit)? = null
+    var onZoomChanged: ((Float) -> Unit)? = null
+
+    fun setBitmapColorFilter(filter: ColorFilter?) {
+        bitmapPaint.colorFilter = filter
+        invalidate()
+    }
+
+    fun currentZoomRatio(): Float = if (minScale > 0f) scale / minScale else 1f
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
@@ -53,6 +64,7 @@ open class ImageZoomView @JvmOverloads constructor(
             translateY = detector.focusY - ratio * (detector.focusY - translateY)
             clampTranslation()
             invalidate()
+            onZoomChanged?.invoke(currentZoomRatio())
             return true
         }
     })
@@ -100,6 +112,7 @@ open class ImageZoomView @JvmOverloads constructor(
             }
             clampTranslation()
             invalidate()
+            onZoomChanged?.invoke(currentZoomRatio())
             return true
         }
     })
@@ -112,6 +125,25 @@ open class ImageZoomView @JvmOverloads constructor(
             return
         }
         resetTransform()
+        invalidate()
+    }
+
+    /**
+     * 在保持当前缩放倍数与平移视口完全不变的前提下替换更高清的同比例 Bitmap（供 PDF 放大高清重绘使用）。
+     */
+    fun swapBitmapPreservingTransform(newBmp: Bitmap) {
+        val old = bitmap
+        if (old == null || old.width <= 0 || newBmp.width <= 0) {
+            setImageBitmap(newBmp)
+            return
+        }
+        val ratio = old.width.toFloat() / newBmp.width.toFloat()
+        bitmap = newBmp
+        baseScale *= ratio
+        minScale = baseScale
+        maxScale = (baseScale * 6f).coerceAtMost(8f).coerceAtLeast(baseScale * 2f)
+        scale *= ratio
+        clampTranslation()
         invalidate()
     }
 
@@ -187,7 +219,7 @@ open class ImageZoomView @JvmOverloads constructor(
         drawMatrix.reset()
         drawMatrix.setScale(scale, scale)
         drawMatrix.postTranslate(translateX, translateY)
-        canvas.drawBitmap(bmp, drawMatrix, null)
+        canvas.drawBitmap(bmp, drawMatrix, bitmapPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

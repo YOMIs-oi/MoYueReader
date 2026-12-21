@@ -4,7 +4,7 @@
 
 > Made by LinJC with deepseek HARNESS
 
-最新版本：[`墨阅 1.3.3 新图标版 · GitHub Releases`](https://github.com/YOMIs-oi/MoYueReader/releases/latest)（约 190 MB，内置离线朗读模型）
+最新版本：[`墨阅 1.4.0 完整极速版 · GitHub Releases`](https://github.com/YOMIs-oi/MoYueReader/releases/latest)（约 190 MB，内置离线朗读模型）
 
 ---
 

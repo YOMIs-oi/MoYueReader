@@ -9,9 +9,9 @@ import com.moyue.reader.R
 import com.moyue.reader.data.Book
 import com.moyue.reader.data.Folder
 import com.moyue.reader.databinding.ItemBookBinding
+import com.moyue.reader.databinding.ItemBookListBinding
 import com.moyue.reader.databinding.ItemFolderBinding
 import com.moyue.reader.util.CoverUtil
-import java.io.File
 
 class LibraryAdapter(
     private val onBookClick: (Book, View) -> Unit,
@@ -36,6 +36,13 @@ class LibraryAdapter(
     private val rows = mutableListOf<Row>()
     private var selectionMode = false
     private var selectedIds: Set<String> = emptySet()
+    private var listMode = false
+
+    fun setListMode(isList: Boolean) {
+        if (listMode == isList) return
+        listMode = isList
+        notifyDataSetChanged()
+    }
 
     fun submit(
         folders: List<FolderItem>,
@@ -64,14 +71,15 @@ class LibraryAdapter(
 
     override fun getItemViewType(position: Int): Int = when (rows[position]) {
         is Row.FolderRow -> TYPE_FOLDER
-        is Row.BookRow -> TYPE_BOOK
+        is Row.BookRow -> if (listMode) TYPE_BOOK_LIST else TYPE_BOOK
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
-        return if (viewType == TYPE_FOLDER) {
-            FolderHolder(ItemFolderBinding.inflate(LayoutInflater.from(parent.context), parent, false))
-        } else {
-            BookHolder(ItemBookBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+        val inflater = LayoutInflater.from(parent.context)
+        return when (viewType) {
+            TYPE_FOLDER -> FolderHolder(ItemFolderBinding.inflate(inflater, parent, false))
+            TYPE_BOOK_LIST -> BookListHolder(ItemBookListBinding.inflate(inflater, parent, false))
+            else -> BookHolder(ItemBookBinding.inflate(inflater, parent, false))
         }
     }
 
@@ -80,7 +88,10 @@ class LibraryAdapter(
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         when (val row = rows[position]) {
             is Row.FolderRow -> (holder as FolderHolder).bind(row.item)
-            is Row.BookRow -> (holder as BookHolder).bind(row.book)
+            is Row.BookRow -> when (holder) {
+                is BookListHolder -> holder.bind(row.book)
+                is BookHolder -> holder.bind(row.book)
+            }
         }
     }
 
@@ -132,10 +143,43 @@ class LibraryAdapter(
         }
     }
 
+    inner class BookListHolder(val binding: ItemBookListBinding) : RecyclerView.ViewHolder(binding.root) {
+        fun bind(book: Book) {
+            val selected = selectionMode && selectedIds.contains(book.id)
+            binding.title.text = book.title
+            binding.coverInitial.text = book.title.take(1)
+            binding.coverInitial.setBackgroundColor(CoverUtil.placeholderColor(book.id))
+            binding.formatBadge.text = book.format.label
+            binding.author.text = buildString {
+                append(book.author.ifBlank { "未知作者" })
+                if (book.readingPercent > 0) append(" · 已读 ${book.readingPercent}%")
+                if (book.pageCount > 0) append(" · ${book.pageCount} 页")
+            }
+            CoverLoader.load(book.coverPath, binding.cover, binding.coverInitial)
+            binding.progress.progress = book.readingPercent.coerceIn(0, 100)
+            binding.progress.visibility = if (book.readingPercent > 0) View.VISIBLE else View.GONE
+            binding.selectionMark.visibility = if (selected) View.VISIBLE else View.GONE
+            binding.coverCard.strokeWidth = if (selected) dp(2) else 0
+            binding.coverCard.strokeColor = ContextCompat.getColor(binding.root.context, R.color.accent)
+            binding.root.alpha = if (selectionMode && !selected) 0.7f else 1f
+            binding.root.setOnClickListener { onBookClick(book, binding.root) }
+            binding.root.setOnLongClickListener {
+                onBookLongClick(book, binding.root)
+                true
+            }
+        }
+    }
+
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
-        if (holder is BookHolder) {
-            holder.binding.cover.tag = null
-            holder.binding.cover.setImageDrawable(null)
+        when (holder) {
+            is BookHolder -> {
+                holder.binding.cover.tag = null
+                holder.binding.cover.setImageDrawable(null)
+            }
+            is BookListHolder -> {
+                holder.binding.cover.tag = null
+                holder.binding.cover.setImageDrawable(null)
+            }
         }
     }
 
@@ -145,5 +189,6 @@ class LibraryAdapter(
     companion object {
         private const val TYPE_FOLDER = 0
         private const val TYPE_BOOK = 1
+        private const val TYPE_BOOK_LIST = 2
     }
 }

@@ -80,5 +80,17 @@ class TxtParserTest {
         val s = com.moyue.reader.data.ReaderSettings()
         assertTrue(s.swipePageTurn)
         assertEquals(false, s.volumeKeyPageTurn)
+        assertTrue(s.showFooterInfo)
+        assertEquals("grid", s.shelfViewMode)
+        assertEquals("recent", s.shelfSort)
+    }
+
+    @Test
+    fun chapterSplitterBreaksOversizedChapters() {
+        val bigBody = (1..200).joinToString("\n") { "第${it}段测试文本内容用于检验超大章节自动切分逻辑是否正常工作。" }
+        val bigChapter = com.moyue.reader.data.Chapter("超长章节", "<p>x</p>", bigBody)
+        val split = com.moyue.reader.format.ChapterSplitter.splitOversizedPlain(listOf(bigChapter), maxChars = 1000)
+        assertTrue(split.size >= 4)
+        assertTrue(split.all { it.text.length <= 1200 })
     }
 }

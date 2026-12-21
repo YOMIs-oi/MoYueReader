@@ -77,6 +77,7 @@ class ComicPageView @JvmOverloads constructor(
                 }
                 if (generation.get() == gen) {
                     prefetchSync(src, startPage + 1, gen)
+                    prefetchSync(src, startPage - 1, gen)
                 }
             }.onFailure { err ->
                 post {
@@ -125,7 +126,10 @@ class ComicPageView @JvmOverloads constructor(
             setImageBitmap(cached)
             canvasColor = pageBackground
             val gen = generation.incrementAndGet()
-            executor.execute { prefetchSync(src, index + 1, gen) }
+            executor.execute {
+                prefetchSync(src, index + 1, gen)
+                prefetchSync(src, index - 1, gen)
+            }
             return
         }
         val generationAtRequest = generation.incrementAndGet()
@@ -140,6 +144,7 @@ class ComicPageView @JvmOverloads constructor(
             }
             if (bitmap != null && generation.get() == generationAtRequest) {
                 prefetchSync(src, index + 1, generationAtRequest)
+                prefetchSync(src, index - 1, generationAtRequest)
             }
         }
     }

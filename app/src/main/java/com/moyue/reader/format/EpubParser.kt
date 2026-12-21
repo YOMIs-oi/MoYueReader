@@ -314,12 +314,9 @@ class EpubParser(private val context: Context, private val book: Book) {
                 img.remove()
                 continue
             }
-            val target = File(File(context.filesDir, "reader/assets/${book.id}"), path)
-            if (!target.exists()) {
-                target.parentFile?.mkdirs()
-                runCatching { zip.getInputStream(entry).use { input -> target.outputStream().use { input.copyTo(it) } } }
-            }
-            val encoded = Uri.encode(path, "/")
+            // 不在导入时把全部插图解压写盘，改为阅读时由 BookAssetHandler 按需从 EPUB ZIP 直出，
+            // 大幅加快多图 EPUB 导入速度并减少磁盘占用。
+            val encoded = Uri.encode(entry.name, "/")
             if (img.tagName() == "image") {
                 img.attr("xlink:href", encoded)
                 img.attr("href", encoded)

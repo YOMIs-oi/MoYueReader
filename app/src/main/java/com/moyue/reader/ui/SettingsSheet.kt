@@ -27,7 +27,8 @@ class SettingsSheet(
     private val onCommit: () -> Unit,
     private val onBookInfo: () -> Unit,
     private val onPreviewZones: () -> Unit,
-    private val onRestore: () -> Unit
+    private val onRestore: () -> Unit,
+    private val onImportFont: () -> Unit = {}
 ) {
     private val binding = SheetSettingsBinding.inflate(LayoutInflater.from(activity))
     private val dialog = BottomSheetDialog(activity)
@@ -93,6 +94,8 @@ class SettingsSheet(
                     settings.tapActions = fresh.tapActions
                     settings.swipePageTurn = fresh.swipePageTurn
                     settings.volumeKeyPageTurn = fresh.volumeKeyPageTurn
+                    settings.showFooterInfo = fresh.showFooterInfo
+                    settings.pdfNightInvert = fresh.pdfNightInvert
                     refreshAll()
                     onRestore()
                 }
@@ -166,12 +169,49 @@ class SettingsSheet(
     }
 
     private fun setupFontFamily() {
-        binding.fontGroup.check(if (settings.fontFamily == "sans") R.id.fontSans else R.id.fontSerif)
+        updateFontUi()
+        binding.importFontBtn.setOnClickListener { onImportFont() }
         binding.fontGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            settings.fontFamily = if (checkedId == R.id.fontSans) "sans" else "serif"
-            changed()
+            when (checkedId) {
+                R.id.fontSans -> {
+                    settings.fontFamily = "sans"
+                    changed()
+                }
+                R.id.fontCustom -> {
+                    if (settings.customFontPath.isBlank() || !java.io.File(settings.customFontPath).isFile) {
+                        updateFontUi()
+                        onImportFont()
+                    } else {
+                        settings.fontFamily = "custom"
+                        changed()
+                    }
+                }
+                else -> {
+                    settings.fontFamily = "serif"
+                    changed()
+                }
+            }
         }
+    }
+
+    fun refreshCustomFont() {
+        updateFontUi()
+    }
+
+    private fun updateFontUi() {
+        val hasCustom = settings.customFontPath.isNotBlank() && java.io.File(settings.customFontPath).isFile
+        binding.customFontStatus.text = if (hasCustom) {
+            "已导入：${settings.customFontName.ifBlank { java.io.File(settings.customFontPath).name }}"
+        } else {
+            "可导入本机 .ttf / .otf 字体"
+        }
+        val checked = when (settings.fontFamily) {
+            "sans" -> R.id.fontSans
+            "custom" -> if (hasCustom) R.id.fontCustom else R.id.fontSerif
+            else -> R.id.fontSerif
+        }
+        binding.fontGroup.check(checked)
     }
 
     private fun setupTaps() {
@@ -242,7 +282,7 @@ class SettingsSheet(
         binding.swipeTurnSwitch.isChecked = settings.swipePageTurn
         binding.volumeKeySwitch.isChecked = settings.volumeKeyPageTurn
         binding.keepScreenSwitch2.isChecked = settings.keepScreenOn
-        binding.fontGroup.check(if (settings.fontFamily == "sans") R.id.fontSans else R.id.fontSerif)
+        updateFontUi()
         setupTaps()
     }
 

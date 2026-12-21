@@ -144,14 +144,23 @@ class MobiParser(private val context: Context, private val book: Book) {
         }
         if (chapters.isEmpty()) throw BookParseException("这本 MOBI 没有可显示的正文。")
 
-        var toc = chapterHeads.flatten().distinctBy { "${it.chapterIndex}-${it.anchor}" }
-        if (toc.size < 2) toc = chapters.mapIndexed { i, c -> TocItem(c.title, i) }
-        val all = chapters.joinToString("\n") { it.text }
+        val finalChapters = if (chapters.any { it.text.length > 30000 } && chapterHeads.flatten().size < 2) {
+            ChapterSplitter.splitOversizedPlain(chapters, maxChars = 25000)
+        } else {
+            chapters
+        }
+        var toc = if (finalChapters === chapters) {
+            chapterHeads.flatten().distinctBy { "${it.chapterIndex}-${it.anchor}" }
+        } else {
+            emptyList()
+        }
+        if (toc.size < 2) toc = finalChapters.mapIndexed { i, c -> TocItem(c.title, i) }
+        val all = finalChapters.joinToString("\n") { it.text }
         val stats = HtmlUtil.stats(all)
         return ParsedBook(
             title = title,
             author = author,
-            chapters = chapters,
+            chapters = finalChapters,
             toc = toc,
             charCount = stats.chars,
             wordCount = stats.words,

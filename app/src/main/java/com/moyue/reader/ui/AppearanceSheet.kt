@@ -23,6 +23,7 @@ import kotlin.math.roundToInt
 class AppearanceSheet(
     private val activity: AppCompatActivity,
     private val settings: ReaderSettings,
+    private val isPdf: Boolean = false,
     private val onLive: () -> Unit,
     private val onHideBarsChanged: () -> Unit,
     private val onSave: () -> Unit
@@ -61,6 +62,17 @@ class AppearanceSheet(
         binding.keepScreenSwitch.isChecked = settings.keepScreenOn
         binding.keepScreenSwitch.setOnCheckedChangeListener { _, checked ->
             settings.keepScreenOn = checked
+            onLive()
+        }
+        binding.footerInfoSwitch.isChecked = settings.showFooterInfo
+        binding.footerInfoSwitch.setOnCheckedChangeListener { _, checked ->
+            settings.showFooterInfo = checked
+            onLive()
+        }
+        binding.pdfInvertSwitch.visibility = if (isPdf) View.VISIBLE else View.GONE
+        binding.pdfInvertSwitch.isChecked = settings.pdfNightInvert
+        binding.pdfInvertSwitch.setOnCheckedChangeListener { _, checked ->
+            settings.pdfNightInvert = checked
             onLive()
         }
         buildThemes()

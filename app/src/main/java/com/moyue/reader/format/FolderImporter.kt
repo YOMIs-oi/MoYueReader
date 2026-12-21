@@ -5,7 +5,14 @@ import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import com.moyue.reader.data.BookFormat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
 data class FolderImportResult(
     val folderName: String,
@@ -18,6 +25,7 @@ data class FolderImportResult(
 object FolderImporter {
     private const val MAX_FILES = 3000
     private const val MAX_DEPTH = 6
+    private const val PARALLELISM = 3
 
     suspend fun importFolder(
         context: Context,
@@ -54,24 +62,38 @@ object FolderImporter {
         onProgress("正在扫描文件夹…")
         walk(root, 0)
 
-        var imported = 0
-        var skipped = 0
-        val failures = mutableListOf<String>()
-        for ((index, uri) in files.withIndex()) {
-            onProgress("正在导入 ${index + 1}/${files.size}…")
-            try {
-                BookImporter.import(context, uri, targetFolderId) { step ->
-                    onProgress("${index + 1}/${files.size} · $step")
+        val imported = AtomicInteger(0)
+        val skipped = AtomicInteger(0)
+        val completed = AtomicInteger(0)
+        val failures = Collections.synchronizedList(mutableListOf<String>())
+        val semaphore = Semaphore(PARALLELISM)
+        val total = files.size
+
+        coroutineScope {
+            files.map { uri ->
+                async(Dispatchers.IO) {
+                    semaphore.withPermit {
+                        try {
+                            BookImporter.import(context, uri, targetFolderId) { step ->
+                                val done = completed.get() + 1
+                                onProgress("正在并行导入 $done/$total · $step")
+                            }
+                            imported.incrementAndGet()
+                        } catch (e: DuplicateBookException) {
+                            skipped.incrementAndGet()
+                        } catch (e: Exception) {
+                            failures.add(e.message ?: "导入失败")
+                        } finally {
+                            val done = completed.incrementAndGet()
+                            onProgress("已完成 $done/$total 本…")
+                        }
+                    }
                 }
-                imported++
-            } catch (e: DuplicateBookException) {
-                skipped++
-            } catch (e: Exception) {
-                failures.add(e.message ?: "导入失败")
-            }
+            }.awaitAll()
         }
+
         if (truncated) failures.add("文件超过 $MAX_FILES 本，已只处理前 $MAX_FILES 本")
-        FolderImportResult(folderName, files.size, imported, skipped, failures)
+        FolderImportResult(folderName, files.size, imported.get(), skipped.get(), failures.toList())
     }
 
     private fun isSupported(name: String): Boolean {

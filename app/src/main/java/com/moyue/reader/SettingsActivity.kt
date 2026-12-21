@@ -64,6 +64,8 @@ class SettingsActivity : AppCompatActivity() {
                     old.tapActions = fresh.tapActions
                     old.swipePageTurn = fresh.swipePageTurn
                     old.volumeKeyPageTurn = fresh.volumeKeyPageTurn
+                    old.showFooterInfo = fresh.showFooterInfo
+                    old.pdfNightInvert = fresh.pdfNightInvert
                     Store.saveSettings()
                     Toast.makeText(this, R.string.restored, Toast.LENGTH_SHORT).show()
                 }

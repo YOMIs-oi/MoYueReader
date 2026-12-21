@@ -230,6 +230,11 @@ object BookCache {
     }
 
     /**
+     * 纯内存查询单章（零磁盘 I/O，可安全在主线程调用）。
+     */
+    fun peekChapter(bookId: String, index: Int): Chapter? = chapterMemCache.get("$bookId:$index")
+
+    /**
      * 按章节索引随机读取单章内容，优先命中内存 LRU 缓存，未命中则 RandomAccessFile 定位读取（< 1 ms）。
      */
     fun loadChapter(bookId: String, index: Int, meta: BookMeta? = metaMemCache.get(bookId)): Chapter? {

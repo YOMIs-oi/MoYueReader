@@ -79,15 +79,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val backupExportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) exportBackup(uri)
+    }
+
+    private val backupImportLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importBackup(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         window.statusBarColor = ContextCompat.getColor(this, R.color.paper)
         window.navigationBarColor = ContextCompat.getColor(this, R.color.paper)
+        val night = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
         WindowInsetsControllerCompat(window, binding.root).apply {
-            isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = true
+            isAppearanceLightStatusBars = !night
+            isAppearanceLightNavigationBars = !night
         }
 
         adapter = LibraryAdapter(
@@ -108,8 +118,7 @@ class MainActivity : AppCompatActivity() {
             },
             onFolderLongClick = { folder, view -> showFolderMenu(folder, view) }
         )
-        val span = if (resources.configuration.screenWidthDp >= 600) 3 else 2
-        binding.bookGrid.layoutManager = GridLayoutManager(this, span)
+        applyShelfLayoutMode()
         binding.bookGrid.adapter = adapter
         binding.bookGrid.setHasFixedSize(true)
         setupDragSelection()
@@ -148,19 +157,81 @@ class MainActivity : AppCompatActivity() {
 
         reload()
         warmLastBook()
+        // 主线程首帧绘制空闲后预热 WebView 池，消除首次打开书籍的 Chromium 冷启动延迟。
+        android.os.Looper.myQueue().addIdleHandler {
+            if (!isFinishing && !isDestroyed) {
+                com.moyue.reader.reader.ReaderWebViewPool.warmup(this@MainActivity)
+            }
+            false
+        }
+        handleIncomingViewIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingViewIntent(intent)
+    }
+
+    private fun handleIncomingViewIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        // 清空 action 防止旋转或恢复时重复导入
+        intent.action = Intent.ACTION_MAIN
+        val progress = DialogProgressBinding.inflate(layoutInflater)
+        progress.progressText.text = "正在打开外部书籍…"
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setView(progress.root)
+            .setCancelable(false)
+            .create()
+        importDialog = dialog
+        dialog.show()
+        lifecycleScope.launch {
+            val result = runCatching {
+                val displayName = withContext(Dispatchers.IO) { Fmt.displayName(this@MainActivity, uri) }
+                val size = withContext(Dispatchers.IO) { Fmt.sizeOf(this@MainActivity, uri) }
+                val existing = Store.library().books.firstOrNull {
+                    it.importedFileName == displayName && (size <= 0 || it.sizeBytes == size)
+                }
+                existing ?: try {
+                    BookImporter.import(this@MainActivity, uri, null) { step ->
+                        runOnUiThread { if (!isFinishing) progress.progressText.text = step }
+                    }
+                } catch (dup: DuplicateBookException) {
+                    Store.library().books.firstOrNull { it.importedFileName == dup.name }
+                        ?: throw dup
+                }
+            }
+            importDialog?.dismiss()
+            importDialog = null
+            reload()
+            result.onSuccess { book ->
+                openBook(book)
+            }.onFailure { e ->
+                toast(e.message ?: "无法导入此文件")
+            }
+        }
+    }
+
+    private fun applyShelfLayoutMode() {
+        val isList = Store.settings().shelfViewMode == "list"
+        val span = if (isList) 1 else if (resources.configuration.screenWidthDp >= 600) 3 else 2
+        binding.bookGrid.layoutManager = GridLayoutManager(this, span)
+        adapter.setListMode(isList)
     }
 
     /**
-     * 预热最近打开的书籍元数据与当前章到内存 LRU 缓存，点开书架即可秒开。
+     * 预热最近打开的书籍状态、元数据与当前章到内存缓存，点开书架即可秒开。
      */
     private fun warmLastBook() {
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
                 val book = Store.library().books.maxByOrNull { it.lastOpenedAt } ?: return@launch
+                val st = Store.state(book.id)
                 if (book.format == BookFormat.PDF || book.format == BookFormat.COMIC) return@launch
                 if (!File(book.filePath).isFile) return@launch
                 val meta = BookCache.loadMeta(this@MainActivity, book) ?: return@launch
-                val ch = Store.state(book.id).progress.chapterIndex
+                val ch = st.progress.chapterIndex
                     .coerceIn(0, (meta.chapters.size - 1).coerceAtLeast(0))
                 BookCache.loadChapter(book.id, ch, meta)
             }
@@ -182,6 +253,12 @@ class MainActivity : AppCompatActivity() {
         if (selectionMode && selectedIds.isEmpty()) selectionMode = false
         buildFolderChips(books)
 
+        val comparator: Comparator<Book> = when (Store.settings().shelfSort) {
+            "title" -> compareBy<Book> { it.title.lowercase() }
+            "added" -> compareByDescending<Book> { it.addedAt }
+            "progress" -> compareByDescending<Book> { it.readingPercent }.thenByDescending { it.lastOpenedAt }
+            else -> compareByDescending<Book> { it.lastOpenedAt }.thenByDescending { it.addedAt }
+        }
         val filtered = books.asSequence()
             .filter { book ->
                 when (selectedFolder) {
@@ -194,7 +271,7 @@ class MainActivity : AppCompatActivity() {
                 query.isBlank() || book.title.contains(query, true) ||
                     book.author.contains(query, true) || book.importedFileName.contains(query, true)
             }
-            .sortedWith(compareByDescending<Book> { it.lastOpenedAt }.thenByDescending { it.addedAt })
+            .sortedWith(comparator)
             .toList()
         visibleBooks = filtered
         val folders = buildFolderItems(books)
@@ -561,6 +638,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showMainMenu() {
         val popup = PopupMenu(this, binding.moreButton)
+        val isList = Store.settings().shelfViewMode == "list"
         popup.menu.add(0, 1, 0, "新建文件夹")
         popup.menu.add(0, 4, 1, getString(R.string.from_folder))
         val lastUri = Store.prefs().getString("last_folder_uri", "")
@@ -569,8 +647,13 @@ class MainActivity : AppCompatActivity() {
             val label = if (lastName.isNullOrBlank()) "上次文件夹" else lastName
             popup.menu.add(0, 5, 2, getString(R.string.rescan_folder, label))
         }
-        popup.menu.add(0, 2, 3, "DeepSeek 设置")
-        popup.menu.add(0, 3, 4, "关于墨阅")
+        popup.menu.add(0, 6, 3, if (isList) "切换为网格视图" else "切换为列表视图")
+        popup.menu.add(0, 7, 4, "书架排序方式")
+        popup.menu.add(0, 8, 5, "外观模式（深色/浅色）")
+        popup.menu.add(0, 9, 6, "备份阅读记录与笔记")
+        popup.menu.add(0, 10, 7, "恢复阅读记录与笔记")
+        popup.menu.add(0, 2, 8, "DeepSeek 设置")
+        popup.menu.add(0, 3, 9, "关于墨阅")
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> showCreateFolder(null)
@@ -579,12 +662,87 @@ class MainActivity : AppCompatActivity() {
                     runCatching { startFolderImport(Uri.parse(lastUri)) }
                         .onFailure { toast(getString(R.string.folder_permission_lost)) }
                 }
+                6 -> {
+                    Store.settings().shelfViewMode = if (isList) "grid" else "list"
+                    Store.saveSettings()
+                    applyShelfLayoutMode()
+                }
+                7 -> showSortDialog()
+                8 -> showAppThemeDialog()
+                9 -> backupExportLauncher.launch("墨阅阅读备份.json")
+                10 -> backupImportLauncher.launch(arrayOf("application/json", "*/*"))
                 2 -> startActivity(Intent(this, SettingsActivity::class.java))
                 3 -> showAbout()
             }
             true
         }
         popup.show()
+    }
+
+    private fun showSortDialog() {
+        val keys = arrayOf("recent", "title", "added", "progress")
+        val labels = arrayOf("最近阅读", "按书名", "按导入时间", "按阅读进度")
+        val current = keys.indexOf(Store.settings().shelfSort).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("书架排序方式")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                Store.settings().shelfSort = keys[which]
+                Store.saveSettings()
+                dialog.dismiss()
+                reload()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showAppThemeDialog() {
+        val keys = arrayOf("system", "light", "dark")
+        val labels = arrayOf("跟随系统", "始终浅色", "始终深色")
+        val current = keys.indexOf(Store.settings().appThemeMode).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("书架与弹窗外观")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                Store.settings().appThemeMode = keys[which]
+                Store.saveSettings()
+                dialog.dismiss()
+                App.applyAppTheme(keys[which])
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun exportBackup(uri: Uri) {
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = Store.exportBackupJson()
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } != null
+                }.getOrDefault(false)
+            }
+            toast(if (ok) "阅读记录、设置与笔记已备份" else "备份失败")
+        }
+    }
+
+    private fun importBackup(uri: Uri) {
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: throw IllegalArgumentException("无法读取备份文件")
+                    Store.restoreBackupJson(json)
+                }
+            }
+            result.onSuccess { (booksMatched, notesRestored) ->
+                App.applyAppTheme(Store.settings().appThemeMode)
+                applyShelfLayoutMode()
+                reload()
+                toast("已恢复 $booksMatched 本书的进度与 $notesRestored 条笔记")
+            }.onFailure { e ->
+                toast(e.message ?: "恢复备份失败")
+            }
+        }
     }
 
     private fun showCreateFolder(parentId: String?) {

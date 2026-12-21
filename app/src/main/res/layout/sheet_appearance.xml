@@ -166,8 +166,27 @@
         android:id="@+id/keepScreenSwitch"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:minHeight="48dp"
+        android:minHeight="44dp"
         android:text="@string/keep_screen_on"
         android:textColor="@color/ink"
         android:textSize="13sp" />
+
+    <com.google.android.material.materialswitch.MaterialSwitch
+        android:id="@+id/footerInfoSwitch"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="44dp"
+        android:text="页脚显示时间与电量"
+        android:textColor="@color/ink"
+        android:textSize="13sp" />
+
+    <com.google.android.material.materialswitch.MaterialSwitch
+        android:id="@+id/pdfInvertSwitch"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="44dp"
+        android:text="PDF 夜间柔和反色"
+        android:textColor="@color/ink"
+        android:textSize="13sp"
+        android:visibility="gone" />
 </LinearLayout>
