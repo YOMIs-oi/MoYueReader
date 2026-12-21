@@ -1,0 +1,138 @@
+package com.moyue.reader.reader
+
+import android.content.Context
+import com.google.gson.Gson
+import com.moyue.reader.data.Chapter
+import com.moyue.reader.data.Note
+import com.moyue.reader.data.Progress
+import com.moyue.reader.data.ReaderSettings
+import org.json.JSONObject
+
+object ReaderAssets {
+    private val gson = Gson()
+    @Volatile
+    private var cachedShellTemplate: String? = null
+
+    /**
+     * 生成轻量单章阅读壳 HTML（不含任何书籍正文，仅 ~18 KB）。
+     * 模板首次读取后常驻内存，打开书籍无需再写盘生成几 MB 的整本 HTML。
+     */
+    fun buildShellHtml(context: Context, bookId: String): String {
+        val template = cachedShellTemplate ?: synchronized(this) {
+            cachedShellTemplate ?: run {
+                val html = read(context, "reader/reader.html")
+                val css = read(context, "reader/reader.css")
+                val js = read(context, "reader/reader.js")
+                html.replace("/*__CSS__*/", css)
+                    .replace("/*__JS__*/", js)
+                    .also { cachedShellTemplate = it }
+            }
+        }
+        return template.replace("__BASE_URL__", "https://appassets.androidplatform.net/book/$bookId/")
+    }
+
+    /**
+     * 构造传给 JS Reader.loadChapter(payload) 的 JSON 参数。
+     */
+    fun chapterPayloadJson(
+        chapterIndex: Int,
+        title: String,
+        html: String,
+        settings: ReaderSettings,
+        notes: List<Note>,
+        targetPage: Int? = null,
+        targetOffset: Int? = null,
+        targetAnchor: String? = null
+    ): String {
+        val target = mutableMapOf<String, Any>()
+        if (!targetAnchor.isNullOrBlank()) {
+            target["anchor"] = targetAnchor
+        } else if (targetPage != null) {
+            target["page"] = targetPage
+        } else if (targetOffset != null && targetOffset > 0) {
+            target["offset"] = targetOffset
+        }
+        val payload = mapOf(
+            "chapterIndex" to chapterIndex,
+            "title" to title,
+            "html" to html,
+            "style" to styleMap(settings),
+            "notes" to notes.filter { it.chapterIndex == chapterIndex }.map {
+                mapOf(
+                    "id" to it.id,
+                    "chapterIndex" to it.chapterIndex,
+                    "startOffset" to it.startOffset,
+                    "endOffset" to it.endOffset
+                )
+            },
+            "target" to target
+        )
+        return gson.toJson(payload)
+    }
+
+    fun buildHtml(
+        context: Context,
+        chapters: List<Chapter>,
+        settings: ReaderSettings,
+        notes: List<Note>,
+        progress: Progress,
+        baseUrl: String = ""
+    ): String = buildShellHtml(context, baseUrl)
+
+    fun buildStandaloneHtml(context: Context, bookId: String, chapters: List<Chapter>): String =
+        buildShellHtml(context, bookId)
+
+    fun styleJson(settings: ReaderSettings): String = configJson(settings)
+
+    fun notesJson(notes: List<Note>): String = gson.toJson(notes.map {
+        mapOf(
+            "id" to it.id,
+            "chapterIndex" to it.chapterIndex,
+            "startOffset" to it.startOffset,
+            "endOffset" to it.endOffset
+        )
+    }).replace("</", "<\\/")
+
+    private fun styleMap(settings: ReaderSettings): Map<String, Any> {
+        val theme = com.moyue.reader.data.ReaderThemes.get(settings.themeId)
+        return mapOf(
+            "fontSize" to settings.fontSize,
+            "lineHeight" to settings.lineHeight,
+            "letterSpacing" to settings.letterSpacing,
+            "imageScale" to settings.imageScale,
+            "marginH" to settings.marginH,
+            "marginV" to settings.marginV,
+            "fontFamily" to settings.fontFamily,
+            "textColor" to settings.textColor,
+            "backgroundColor" to settings.backgroundColor,
+            "accent" to theme.accent,
+            "paperTexture" to theme.paperTexture,
+            "justify" to settings.justify,
+            "animate" to settings.pageAnimation,
+            "themeId" to settings.themeId
+        )
+    }
+
+    private fun configJson(settings: ReaderSettings): String {
+        val theme = com.moyue.reader.data.ReaderThemes.get(settings.themeId)
+        val obj = JSONObject()
+        obj.put("fontSize", settings.fontSize)
+        obj.put("lineHeight", settings.lineHeight)
+        obj.put("letterSpacing", settings.letterSpacing)
+        obj.put("imageScale", settings.imageScale)
+        obj.put("marginH", settings.marginH)
+        obj.put("marginV", settings.marginV)
+        obj.put("fontFamily", settings.fontFamily)
+        obj.put("textColor", settings.textColor)
+        obj.put("backgroundColor", settings.backgroundColor)
+        obj.put("accent", theme.accent)
+        obj.put("paperTexture", theme.paperTexture)
+        obj.put("justify", settings.justify)
+        obj.put("animate", settings.pageAnimation)
+        obj.put("themeId", settings.themeId)
+        return obj.toString()
+    }
+
+    private fun read(context: Context, path: String): String =
+        context.assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
+}
