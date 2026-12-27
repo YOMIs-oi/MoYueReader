@@ -10,6 +10,7 @@ import com.moyue.reader.data.ParsedBook
 import com.moyue.reader.data.TocItem
 import com.moyue.reader.util.CoverUtil
 import com.moyue.reader.util.Fmt
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageDestination
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
@@ -22,7 +23,7 @@ class PdfParser(private val context: Context, private val book: Book) {
         val file = File(book.filePath)
         var doc: PDDocument? = null
         try {
-            doc = PDDocument.load(file)
+            doc = PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly())
             val pages = doc.numberOfPages
             if (pages <= 0) throw BookParseException("PDF 文件没有页面。")
             val info = doc.documentInformation
@@ -96,14 +97,16 @@ class PdfParser(private val context: Context, private val book: Book) {
             val title = current.title?.trim().orEmpty()
             if (title.isNotBlank()) {
                 val page = runCatching {
-                    val dest = current.destination
-                    val pageDest = dest as? PDPageDestination
-                    val pageObj = pageDest?.page
-                    when {
-                        pageObj != null -> doc.pages.indexOf(pageObj)
-                        pageDest?.pageNumber != null && pageDest.pageNumber > 0 ->
-                            pageDest.pageNumber - 1
-                        else -> -1
+                    val found = current.findDestinationPage(doc)
+                    if (found != null) {
+                        doc.pages.indexOf(found)
+                    } else {
+                        val pageDest = current.destination as? PDPageDestination
+                        when {
+                            pageDest?.page != null -> doc.pages.indexOf(pageDest.page)
+                            pageDest?.pageNumber != null && pageDest.pageNumber >= 0 -> pageDest.pageNumber
+                            else -> -1
+                        }
                     }
                 }.getOrDefault(-1)
                 if (page in 0 until doc.numberOfPages) {
@@ -162,14 +165,18 @@ class PdfParser(private val context: Context, private val book: Book) {
                 PdfRenderer(pfd).use rendererUse@ { renderer ->
                     if (renderer.pageCount <= 0) return@rendererUse null
                     renderer.openPage(0).use { page ->
+                        val pw = page.width.coerceAtLeast(1)
+                        val ph = page.height.coerceAtLeast(1)
                         val width = 600
-                        val height = (width * page.height.toFloat() / page.width.toFloat()).toInt().coerceAtLeast(1)
+                        val height = (width * ph.toFloat() / pw.toFloat()).toInt().coerceIn(1, 1400)
                         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                        bitmap.eraseColor(Color.WHITE)
-                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        val result = CoverUtil.saveBitmap(bitmap, book.id)
-                        bitmap.recycle()
-                        result
+                        try {
+                            bitmap.eraseColor(Color.WHITE)
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            CoverUtil.saveBitmap(bitmap, book.id)
+                        } finally {
+                            bitmap.recycle()
+                        }
                     }
                 }
             }

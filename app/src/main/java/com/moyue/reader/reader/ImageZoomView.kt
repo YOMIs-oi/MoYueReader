@@ -39,6 +39,12 @@ open class ImageZoomView @JvmOverloads constructor(
             resetTransform()
         }
     var canvasColor: Int = Color.BLACK
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
     var doubleTapZoomEnabled: Boolean = true
     var onTapOutsideImage: (() -> Unit)? = null
     var onZoomChanged: ((Float) -> Unit)? = null

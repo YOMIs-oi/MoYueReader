@@ -38,23 +38,25 @@ class MobiParser(private val context: Context, private val book: Book) {
         val mobiStart = 16
         val isMobi = rec0.size >= 24 && String(rec0, mobiStart, 4, Charsets.US_ASCII) == "MOBI"
         var encoding = 65001
-        var fileVersion = 6
         var headerLength = 0
         var fullName = ""
         var firstImage = 0
-        var exthFlags = 0L
+        var extraDataFlags = 0
         if (isMobi) {
             headerLength = u32(rec0, mobiStart + 4)
             encoding = u32(rec0, mobiStart + 12)
-            fileVersion = u32(rec0, mobiStart + 20)
             val nameOffset = u32(rec0, mobiStart + 68)
             val nameLength = u32(rec0, mobiStart + 72)
-            if (nameOffset > 0 && nameOffset + nameLength <= rec0.size) {
+            if (nameOffset > 0 && nameLength > 0 &&
+                nameOffset.toLong() + nameLength.toLong() <= rec0.size.toLong()
+            ) {
                 val nameCharset = if (encoding == 65001) Charsets.UTF_8 else Charset.forName("windows-1252")
                 fullName = decodeBytes(rec0.copyOfRange(nameOffset, nameOffset + nameLength), nameCharset).trim()
             }
             firstImage = u32(rec0, mobiStart + 92)
-            exthFlags = u32(rec0, mobiStart + 112).toLong() and 0xFFFFFFFFL
+            if (headerLength >= 228 && mobiStart + 228 <= rec0.size) {
+                extraDataFlags = u16(rec0, mobiStart + 226)
+            }
         }
         val charset = when (encoding) {
             65001 -> Charsets.UTF_8
@@ -67,13 +69,15 @@ class MobiParser(private val context: Context, private val book: Book) {
             fullName = String(data, 0, minOf(32, data.size), charset).substringBefore('\u0000').trim()
         }
 
-        val exth = if (isMobi && headerLength > 0) parseExth(rec0, mobiStart + headerLength, exthFlags) else Exth()
+        val exth = if (isMobi && headerLength > 0) parseExth(rec0, mobiStart + headerLength) else Exth()
         val title = exth.title.ifBlank { fullName.ifBlank { book.title.ifBlank { Fmt.cleanTitle(File(book.filePath).name) } } }
         val author = exth.author.ifBlank { "未知作者" }
 
-        val raw = ByteArrayOutputStream(maxOf(textLength, 1024))
+        val safeCap = textLength.coerceIn(1024, 32 * 1024 * 1024)
+        val raw = ByteArrayOutputStream(safeCap)
         for (i in 1..minOf(textRecords, recordCount - 1)) {
-            val rec = record(i)
+            val rawRec = record(i)
+            val rec = stripTrailingExtraData(rawRec, extraDataFlags)
             val chunk = if (compression == 2) decompressPalmDoc(rec) else rec
             raw.write(chunk)
         }
@@ -113,7 +117,11 @@ class MobiParser(private val context: Context, private val book: Book) {
             body.select("a[filepos]").forEach { it.removeAttr("href") }
             body.select("a[href^=javascript], a[href^=data]").forEach { it.removeAttr("href") }
             body.select("img").forEach { img ->
+                val rawSrc = img.attr("src").trim()
                 val recIdx = img.attr("recindex").trim().toIntOrNull()
+                    ?: if (rawSrc.startsWith("kindle:embed:", ignoreCase = true)) {
+                        rawSrc.removePrefix("kindle:embed:").substringBefore('?').toIntOrNull(16)
+                    } else null
                 if (recIdx != null && recIdx > 0 && firstImage > 0) {
                     val targetIdx = firstImage + recIdx - 1
                     val savedName = if (targetIdx in 1 until recordCount) {
@@ -127,11 +135,12 @@ class MobiParser(private val context: Context, private val book: Book) {
                     } else {
                         img.remove()
                     }
-                } else if (img.attr("recindex").isNotBlank()) {
+                } else if (img.attr("recindex").isNotBlank() || rawSrc.startsWith("kindle:embed:", ignoreCase = true)) {
                     img.remove()
                 }
             }
-            val text = body.text().trim()
+            val text = body.select("p,div,h1,h2,h3,h4,li,blockquote").joinToString("\n") { it.text().trim() }
+                .ifBlank { body.text().trim() }
             if (text.isBlank() && body.select("img,svg").isEmpty()) continue
             val h = body.selectFirst("h1,h2,h3")
             val chapterTitle = h?.text()?.trim()?.take(60)
@@ -176,7 +185,7 @@ class MobiParser(private val context: Context, private val book: Book) {
         val thumbOffset: Int = -1
     )
 
-    private fun parseExth(rec0: ByteArray, start: Int, flags: Long): Exth {
+    private fun parseExth(rec0: ByteArray, start: Int): Exth {
         var pos = start
         if (pos < 0 || pos + 12 > rec0.size) return Exth()
         if (String(rec0, pos, 4, Charsets.US_ASCII) != "EXTH") {
@@ -199,7 +208,7 @@ class MobiParser(private val context: Context, private val book: Book) {
         while (p + 8 <= rec0.size && guard < minOf(count, 512)) {
             val type = u32(rec0, p)
             val len = u32(rec0, p + 4)
-            if (len < 8 || p + len > rec0.size) break
+            if (len < 8 || p.toLong() + len.toLong() > rec0.size.toLong()) break
             val payload = rec0.copyOfRange(p + 8, p + len)
             when (type) {
                 100, 517 -> if (author.isBlank()) author = decodeBytes(payload, Charsets.UTF_8).trim()
@@ -250,6 +259,39 @@ class MobiParser(private val context: Context, private val book: Book) {
     }
 
     private fun decompressPalmDoc(input: ByteArray): ByteArray = decompressPalmDocBytes(input)
+
+    /**
+     * 剥离 MOBI6/KF8 记录尾部的 extraDataFlags 附加字节（含多字节重叠标记），
+     * 防止每 ~4KB 出现乱码与断裂标签。
+     */
+    private fun stripTrailingExtraData(record: ByteArray, extraDataFlags: Int): ByteArray {
+        if (extraDataFlags == 0 || record.isEmpty()) return record
+        var end = record.size
+        // Process high-order extra entry bits (bit 1..15) backwards using variable-width trailing integer size
+        var flags = extraDataFlags shr 1
+        while (flags != 0 && end > 0) {
+            if ((flags and 1) != 0) {
+                var size = 0
+                var shift = 0
+                var pos = end - 1
+                while (pos >= 0 && shift < 28) {
+                    val b = record[pos].toInt() and 0xFF
+                    size = size or ((b and 0x7F) shl shift)
+                    shift += 7
+                    pos--
+                    if ((b and 0x80) != 0) break
+                }
+                end = (end - size).coerceAtLeast(0)
+            }
+            flags = flags shr 1
+        }
+        // Bit 0: multibyte character overlap trailer (low 2 bits of last byte + 1)
+        if ((extraDataFlags and 1) != 0 && end > 0) {
+            val overlap = (record[end - 1].toInt() and 0x03) + 1
+            end = (end - overlap).coerceAtLeast(0)
+        }
+        return if (end == record.size) record else record.copyOf(end)
+    }
 
     companion object {
         fun decompressPalmDocBytes(input: ByteArray): ByteArray {

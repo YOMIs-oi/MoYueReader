@@ -35,6 +35,9 @@ object FolderImporter {
     ): FolderImportResult = withContext(Dispatchers.IO) {
         val root = DocumentFile.fromTreeUri(context, treeUri)
             ?: throw BookParseException("无法读取所选文件夹")
+        if (!root.canRead()) {
+            throw BookParseException("文件夹读取权限已失效，请重新授权")
+        }
         val folderName = root.name ?: "所选文件夹"
         val files = mutableListOf<Uri>()
         var scanned = 0
@@ -42,7 +45,14 @@ object FolderImporter {
 
         fun walk(dir: DocumentFile, depth: Int) {
             if (depth > MAX_DEPTH || files.size >= MAX_FILES) return
-            val children = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
+            val children = try {
+                dir.listFiles()
+            } catch (e: SecurityException) {
+                if (depth == 0) throw BookParseException("文件夹读取权限已失效，请重新授权", e)
+                emptyArray()
+            } catch (_: Exception) {
+                emptyArray()
+            }
             for (child in children) {
                 if (files.size >= MAX_FILES) {
                     truncated = true

@@ -11,6 +11,7 @@ import com.moyue.reader.data.Folder
 import com.moyue.reader.databinding.ItemBookBinding
 import com.moyue.reader.databinding.ItemBookListBinding
 import com.moyue.reader.databinding.ItemFolderBinding
+import com.moyue.reader.databinding.ItemFolderListBinding
 import com.moyue.reader.util.CoverUtil
 
 class LibraryAdapter(
@@ -70,7 +71,7 @@ class LibraryAdapter(
     }
 
     override fun getItemViewType(position: Int): Int = when (rows[position]) {
-        is Row.FolderRow -> TYPE_FOLDER
+        is Row.FolderRow -> if (listMode) TYPE_FOLDER_LIST else TYPE_FOLDER
         is Row.BookRow -> if (listMode) TYPE_BOOK_LIST else TYPE_BOOK
     }
 
@@ -78,6 +79,7 @@ class LibraryAdapter(
         val inflater = LayoutInflater.from(parent.context)
         return when (viewType) {
             TYPE_FOLDER -> FolderHolder(ItemFolderBinding.inflate(inflater, parent, false))
+            TYPE_FOLDER_LIST -> FolderListHolder(ItemFolderListBinding.inflate(inflater, parent, false))
             TYPE_BOOK_LIST -> BookListHolder(ItemBookListBinding.inflate(inflater, parent, false))
             else -> BookHolder(ItemBookBinding.inflate(inflater, parent, false))
         }
@@ -87,7 +89,10 @@ class LibraryAdapter(
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         when (val row = rows[position]) {
-            is Row.FolderRow -> (holder as FolderHolder).bind(row.item)
+            is Row.FolderRow -> when (holder) {
+                is FolderListHolder -> holder.bind(row.item)
+                is FolderHolder -> holder.bind(row.item)
+            }
             is Row.BookRow -> when (holder) {
                 is BookListHolder -> holder.bind(row.book)
                 is BookHolder -> holder.bind(row.book)
@@ -96,6 +101,23 @@ class LibraryAdapter(
     }
 
     inner class FolderHolder(val binding: ItemFolderBinding) : RecyclerView.ViewHolder(binding.root) {
+        fun bind(item: FolderItem) {
+            binding.folderName.text = item.title
+            binding.folderSub.text = item.subtitle
+            binding.folderBadge.text = item.badge
+            binding.folderBadge.visibility = if (item.badge.isBlank()) View.GONE else View.VISIBLE
+            binding.folderIcon.visibility = if (item.isBack) View.GONE else View.VISIBLE
+            binding.backIcon.visibility = if (item.isBack) View.VISIBLE else View.GONE
+            binding.root.alpha = if (selectionMode) 0.55f else 1f
+            binding.root.setOnClickListener { onFolderClick(item) }
+            binding.root.setOnLongClickListener {
+                item.folder?.let { folder -> onFolderLongClick(folder, binding.root) }
+                true
+            }
+        }
+    }
+
+    inner class FolderListHolder(val binding: ItemFolderListBinding) : RecyclerView.ViewHolder(binding.root) {
         fun bind(item: FolderItem) {
             binding.folderName.text = item.title
             binding.folderSub.text = item.subtitle
@@ -190,5 +212,6 @@ class LibraryAdapter(
         private const val TYPE_FOLDER = 0
         private const val TYPE_BOOK = 1
         private const val TYPE_BOOK_LIST = 2
+        private const val TYPE_FOLDER_LIST = 3
     }
 }

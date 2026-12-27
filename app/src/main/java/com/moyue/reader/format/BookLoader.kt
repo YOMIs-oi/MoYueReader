@@ -88,95 +88,156 @@ object TxtParser {
     )
 
     fun parse(file: File, book: Book): ParsedBook {
-        val bytes = file.readBytes()
-        val text = decode(bytes).replace("\r\n", "\n").replace('\r', '\n')
-        if (text.isBlank()) throw BookParseException("这本书没有可显示的正文。")
-
-        val lines = text.lines()
+        val (charset, skipBytes) = detectCharset(file)
         var title = book.title.ifBlank { Fmt.cleanTitle(file.name) }
         var author = book.author
-        for (line in lines.take(12)) {
-            val t = line.trim()
-            if (t.length in 2..80) {
-                val mt = Regex("^(?:书名|标题)\\s*[:：]\\s*(.+)$").find(t)
-                val ma = Regex("^(?:作者|著者)\\s*[:：]\\s*(.+)$").find(t)
-                if (mt != null && mt.groupValues[1].isNotBlank()) title = mt.groupValues[1].trim()
-                if (ma != null && ma.groupValues[1].isNotBlank()) author = ma.groupValues[1].trim()
-            }
-        }
-
-        val headingIndices = mutableListOf<Int>()
-        for ((i, line) in lines.withIndex()) {
-            val t = line.trim()
-            if (t.isEmpty() || t.length > 48) continue
-            if (headingRegex.matches(t) && !t.endsWith("。") && !t.contains("，")) {
-                headingIndices.add(i)
-            }
-        }
-
         val chapters = mutableListOf<Chapter>()
-        if (headingIndices.size >= 2) {
-            val first = headingIndices.first()
-            if (first > 0) {
-                val preface = lines.subList(0, first).joinToString("\n").trim()
-                if (preface.isNotBlank()) {
-                    chapters.add(makeChapter("前言", preface, showHeading = false))
-                }
+        var currentHeading: String? = null
+        var currentShowHeading = false
+        val buffer = StringBuilder(4096)
+        var sectionCounter = 0
+        var headingMatches = 0
+        var lineIndex = 0
+        var hasContent = false
+
+        fun flushBuffer(splitSuffix: Int = 0) {
+            val body = buffer.toString().trim()
+            buffer.setLength(0)
+            if (body.isEmpty() && currentHeading == null) return
+            hasContent = true
+            val baseTitle = currentHeading ?: run {
+                sectionCounter++
+                if (headingMatches > 0 && chapters.isEmpty()) "前言" else "第 $sectionCounter 节"
             }
-            for ((n, idx) in headingIndices.withIndex()) {
-                val end = if (n + 1 < headingIndices.size) headingIndices[n + 1] else lines.size
-                val heading = lines[idx].trim()
-                val body = lines.subList(idx + 1, end).joinToString("\n").trim()
-                chapters.add(makeChapter(heading, body, heading))
-            }
+            val finalTitle = if (splitSuffix > 1) "$baseTitle ($splitSuffix)" else baseTitle
+            chapters.add(
+                makeChapter(
+                    title = finalTitle,
+                    body = body,
+                    heading = baseTitle,
+                    showHeading = currentShowHeading && splitSuffix <= 1
+                )
+            )
         }
 
-        if (chapters.sumOf { it.text.length } < text.length / 2) {
-            chapters.clear()
-            val cleanLines = lines.filter { it.isNotBlank() }
-            var start = 0
-            var section = 1
-            while (start < cleanLines.size) {
-                var end = start
-                var size = 0
-                while (end < cleanLines.size && size < 9000) {
-                    size += cleanLines[end].length
-                    end++
+        var splitPart = 0
+        java.io.FileInputStream(file).use { fis ->
+            if (skipBytes > 0) fis.skip(skipBytes.toLong())
+            java.io.BufferedReader(java.io.InputStreamReader(fis, charset), 64 * 1024).use { reader ->
+                while (true) {
+                    val rawLine = reader.readLine() ?: break
+                    val t = rawLine.trim()
+                    if (lineIndex < 12 && t.length in 2..80) {
+                        val mt = Regex("^(?:书名|标题)\\s*[:：]\\s*(.+)$").find(t)
+                        val ma = Regex("^(?:作者|著者)\\s*[:：]\\s*(.+)$").find(t)
+                        if (mt != null && mt.groupValues[1].isNotBlank()) title = mt.groupValues[1].trim()
+                        if (ma != null && ma.groupValues[1].isNotBlank()) author = ma.groupValues[1].trim()
+                    }
+                    lineIndex++
+
+                    val isHeading = t.isNotEmpty() && t.length <= 48 &&
+                        headingRegex.matches(t) && !t.endsWith("。") && !t.contains("，")
+                    if (isHeading) {
+                        headingMatches++
+                        if (buffer.isNotEmpty() || currentHeading != null) {
+                            flushBuffer(if (splitPart > 0) splitPart + 1 else 0)
+                        }
+                        currentHeading = t
+                        currentShowHeading = true
+                        splitPart = 0
+                        continue
+                    }
+
+                    if (buffer.isNotEmpty()) buffer.append('\n')
+                    buffer.append(rawLine)
+                    // Stream-split oversized chapters/unheaded books on the fly so peak RAM stays minimal.
+                    val chunkLimit = if (currentHeading == null) 9000 else 25000
+                    if (buffer.length >= chunkLimit) {
+                        splitPart++
+                        flushBuffer(if (currentHeading != null) splitPart else 0)
+                        if (currentHeading == null) splitPart = 0
+                    }
                 }
-                if (end < cleanLines.size && end - start > 8) {
-                    // try to stop at a blank-ish boundary
-                    var probe = end
-                    while (probe > start + 4 && cleanLines[probe - 1].trim().isNotEmpty()) probe--
-                    if (probe > start + 4) end = probe
-                }
-                val body = cleanLines.subList(start, end).joinToString("\n")
-                chapters.add(makeChapter("第 $section 节", body, showHeading = false))
-                section++
-                start = end
             }
         }
-
-        if (chapters.isEmpty()) chapters.add(makeChapter("正文", text, showHeading = false))
+        if (buffer.isNotEmpty() || currentHeading != null) {
+            flushBuffer(if (splitPart > 0) splitPart + 1 else 0)
+        }
+        if (!hasContent || chapters.isEmpty()) throw BookParseException("这本书没有可显示的正文。")
 
         val merged = mergeVolumeContext(chapters)
-        val safeChapters = ChapterSplitter.splitOversizedPlain(merged, maxChars = 25000)
-        chapters.clear()
-        chapters.addAll(safeChapters)
-
-        val toc = chapters.mapIndexed { index, ch ->
-            TocItem(ch.title, index, level = 0)
+        val toc = merged.mapIndexed { index, ch -> TocItem(ch.title, index, level = 0) }
+        var totalChars = 0L
+        var totalWords = 0L
+        for (ch in merged) {
+            val st = HtmlUtil.stats(ch.text)
+            totalChars += st.chars
+            totalWords += st.words
         }
-        val allText = chapters.joinToString("\n") { it.text }
-        val stats = HtmlUtil.stats(allText)
         return ParsedBook(
             title = title,
             author = author.ifBlank { "未知作者" },
-            chapters = chapters,
+            chapters = merged,
             toc = toc,
-            charCount = stats.chars,
-            wordCount = stats.words,
+            charCount = totalChars,
+            wordCount = totalWords,
             tocGenerated = true
         )
+    }
+
+    private fun detectCharset(file: File): Pair<Charset, Int> {
+        val sample = ByteArray(64 * 1024)
+        val len = runCatching {
+            java.io.FileInputStream(file).use { input ->
+                var total = 0
+                while (total < sample.size) {
+                    val n = input.read(sample, total, sample.size - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                total
+            }
+        }.getOrDefault(0)
+        if (len >= 3 && sample[0] == 0xEF.toByte() && sample[1] == 0xBB.toByte() && sample[2] == 0xBF.toByte()) {
+            return Charsets.UTF_8 to 3
+        }
+        if (len >= 2 && sample[0] == 0xFF.toByte() && sample[1] == 0xFE.toByte()) {
+            return Charsets.UTF_16LE to 2
+        }
+        if (len >= 2 && sample[0] == 0xFE.toByte() && sample[1] == 0xFF.toByte()) {
+            return Charsets.UTF_16BE to 2
+        }
+        // Check UTF-8 validity on sample (stop 4 bytes early to avoid cutting a multibyte char at sample boundary)
+        val checkLen = if (len == sample.size) len - 4 else len
+        var validUtf8Seq = 0
+        var invalidUtf8Seq = 0
+        var i = 0
+        while (i < checkLen) {
+            val b0 = sample[i].toInt() and 0xFF
+            when {
+                b0 < 0x80 -> i++
+                b0 in 0xC2..0xDF && i + 1 < len && (sample[i + 1].toInt() and 0xC0) == 0x80 -> {
+                    validUtf8Seq++; i += 2
+                }
+                b0 in 0xE0..0xEF && i + 2 < len &&
+                    (sample[i + 1].toInt() and 0xC0) == 0x80 &&
+                    (sample[i + 2].toInt() and 0xC0) == 0x80 -> {
+                    validUtf8Seq++; i += 3
+                }
+                b0 in 0xF0..0xF4 && i + 3 < len &&
+                    (sample[i + 1].toInt() and 0xC0) == 0x80 &&
+                    (sample[i + 2].toInt() and 0xC0) == 0x80 &&
+                    (sample[i + 3].toInt() and 0xC0) == 0x80 -> {
+                    validUtf8Seq++; i += 4
+                }
+                else -> { invalidUtf8Seq++; i++ }
+            }
+        }
+        if (invalidUtf8Seq == 0 || (validUtf8Seq > 20 && validUtf8Seq > invalidUtf8Seq * 20)) {
+            return Charsets.UTF_8 to 0
+        }
+        val gb = runCatching { Charset.forName("GB18030") }.getOrDefault(Charsets.UTF_8)
+        return gb to 0
     }
 
     private fun isVolumeTitle(title: String): Boolean {
@@ -219,29 +280,6 @@ object TxtParser {
             append(HtmlUtil.paragraphsToHtml(body))
         }
         return Chapter(title = title, html = html, text = body)
-    }
-
-    private fun decode(bytes: ByteArray): String {
-        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
-            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
-        }
-        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
-            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
-        }
-        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
-            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
-        }
-        val utf8 = runCatching {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                .decode(java.nio.ByteBuffer.wrap(bytes))
-                .toString()
-        }.getOrNull()
-        if (utf8 != null) return utf8
-        val gb = runCatching { String(bytes, Charset.forName("GB18030")) }.getOrNull()
-        if (gb != null && gb.isNotBlank()) return gb
-        return String(bytes, Charsets.UTF_8)
     }
 }
 

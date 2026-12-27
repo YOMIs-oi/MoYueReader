@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:fillViewport="true">
+
+<LinearLayout
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
@@ -115,12 +120,18 @@
         android:textColor="@color/ink_soft"
         android:textSize="12sp" />
 
-    <LinearLayout
-        android:id="@+id/bgColorRow"
+    <HorizontalScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:orientation="horizontal" />
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:id="@+id/bgColorRow"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
 
     <TextView
         android:layout_width="wrap_content"
@@ -130,12 +141,18 @@
         android:textColor="@color/ink_soft"
         android:textSize="12sp" />
 
-    <LinearLayout
-        android:id="@+id/textColorRow"
+    <HorizontalScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:orientation="horizontal" />
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:id="@+id/textColorRow"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
 
     <View
         android:layout_width="match_parent"
@@ -189,4 +206,15 @@
         android:textColor="@color/ink"
         android:textSize="13sp"
         android:visibility="gone" />
+
+    <com.google.android.material.materialswitch.MaterialSwitch
+        android:id="@+id/pdfAutoCropSwitch"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="44dp"
+        android:text="PDF 自动切白边（放大正文）"
+        android:textColor="@color/ink"
+        android:textSize="13sp"
+        android:visibility="gone" />
 </LinearLayout>
+</ScrollView>

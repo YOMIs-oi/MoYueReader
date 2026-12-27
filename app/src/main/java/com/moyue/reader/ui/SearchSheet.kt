@@ -21,8 +21,10 @@ import com.moyue.reader.data.SearchHit
 import com.moyue.reader.databinding.ItemSearchBinding
 import com.moyue.reader.databinding.SheetSearchBinding
 import com.moyue.reader.reader.PdfTextRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -55,6 +57,10 @@ class SearchSheet(
             } else false
         }
         binding.searchWeb.setOnClickListener { openWeb() }
+        dialog.setOnDismissListener {
+            searchJob?.cancel()
+            searchJob = null
+        }
         dialog.setOnShowListener {
             if (pendingInitial.isNotBlank()) {
                 binding.searchQuery.setText(pendingInitial)
@@ -83,6 +89,12 @@ class SearchSheet(
         }
     }
 
+    fun dismiss() {
+        searchJob?.cancel()
+        searchJob = null
+        dialog.dismiss()
+    }
+
     private fun performSearch() {
         val query = binding.searchQuery.text.toString().trim()
         if (query.isBlank()) return
@@ -93,17 +105,29 @@ class SearchSheet(
         binding.searchResults.visibility = View.GONE
         adapter.submit(emptyList())
         searchJob = activity.lifecycleScope.launch {
-            val hits = withContext(Dispatchers.Default) { searchBlocking(query) }
-            binding.searchProgress.visibility = View.GONE
-            adapter.submit(hits)
-            binding.searchResults.visibility = if (hits.isEmpty()) View.GONE else View.VISIBLE
-            binding.searchEmpty.visibility = if (hits.isEmpty()) View.VISIBLE else View.GONE
-            binding.searchCount.visibility = View.VISIBLE
-            binding.searchCount.text = activity.getString(R.string.search_results, hits.size)
+            try {
+                val hits = withContext(Dispatchers.Default) {
+                    searchBlocking(query) { isActive }
+                }
+                if (!isActive || activity.isFinishing || activity.isDestroyed) return@launch
+                binding.searchProgress.visibility = View.GONE
+                adapter.submit(hits)
+                binding.searchResults.visibility = if (hits.isEmpty()) View.GONE else View.VISIBLE
+                binding.searchEmpty.visibility = if (hits.isEmpty()) View.VISIBLE else View.GONE
+                binding.searchCount.visibility = View.VISIBLE
+                binding.searchCount.text = activity.getString(R.string.search_results, hits.size)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                binding.searchProgress.visibility = View.GONE
+                binding.searchEmpty.visibility = View.VISIBLE
+                binding.searchCount.visibility = View.VISIBLE
+                binding.searchCount.text = e.message ?: "搜索失败"
+            }
         }
     }
 
-    private fun searchBlocking(query: String): List<SearchHit> {
+    private fun searchBlocking(query: String, stillActive: () -> Boolean): List<SearchHit> {
         val needle = query.lowercase()
         val hits = mutableListOf<SearchHit>()
         if (book.format == BookFormat.PDF) {
@@ -111,6 +135,7 @@ class SearchSheet(
             try {
                 val pages = repo.allPages()
                 for ((index, text) in pages.withIndex()) {
+                    if (!stillActive()) break
                     var from = 0
                     var count = 0
                     while (count < 3) {
@@ -130,6 +155,8 @@ class SearchSheet(
                     }
                     if (hits.size >= 120) break
                 }
+            } catch (e: Exception) {
+                throw IllegalStateException("该 PDF 暂不支持全文搜索（可能已加密或文件损坏）", e)
             } finally {
                 repo.close()
             }
@@ -139,6 +166,7 @@ class SearchSheet(
         val hasInlineText = chapters.any { it.text.isNotEmpty() }
         if (hasInlineText) {
             for ((index, chapter) in chapters.withIndex()) {
+                if (!stillActive()) break
                 var from = 0
                 var count = 0
                 val lower = chapter.text.lowercase()
@@ -161,6 +189,7 @@ class SearchSheet(
             return hits
         }
         com.moyue.reader.data.BookCache.forEachChapterText(book.id) { index, title, text ->
+            if (!stillActive()) return@forEachChapterText false
             var from = 0
             var count = 0
             val lower = text.lowercase()

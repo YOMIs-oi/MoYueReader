@@ -75,6 +75,12 @@ class AppearanceSheet(
             settings.pdfNightInvert = checked
             onLive()
         }
+        binding.pdfAutoCropSwitch.visibility = if (isPdf) View.VISIBLE else View.GONE
+        binding.pdfAutoCropSwitch.isChecked = settings.pdfAutoCrop
+        binding.pdfAutoCropSwitch.setOnCheckedChangeListener { _, checked ->
+            settings.pdfAutoCrop = checked
+            onLive()
+        }
         buildThemes()
         buildSwatches()
         updateBrightnessLabel()
@@ -83,6 +89,14 @@ class AppearanceSheet(
 
     fun show() {
         dialog.show()
+        runCatching {
+            dialog.behavior.skipCollapsed = true
+            dialog.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
+        }
+    }
+
+    fun dismiss() {
+        dialog.dismiss()
     }
 
     private fun buildThemes() {

@@ -3,18 +3,25 @@ package com.moyue.reader.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.google.gson.GsonBuilder
-import com.moyue.reader.App
+import com.moyue.reader.util.Fmt
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/**
+ * 线程安全的本地存储门面：
+ * 底层基于 WAL 模式 SQLite 事务数据库（MoYueDatabase），首次启动自动从旧版 JSON 无痛迁移，
+ * 对外提供快照式集合读取，彻底消除 ConcurrentModificationException 与半写丢数据问题。
+ */
 object Store {
     private val gson = GsonBuilder().serializeNulls().create()
     private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "moyue-store-io").apply { isDaemon = false }
     }
     private lateinit var app: Context
+    private lateinit var db: MoYueDatabase
     private var library: LibraryData? = null
     private var settings: ReaderSettings? = null
     private val stateCache = mutableMapOf<String, BookState>()
@@ -29,15 +36,46 @@ object Store {
     private val libraryFile: File get() = File(filesDir, "library.json")
     private val settingsFile: File get() = File(filesDir, "settings.json")
 
+    @Synchronized
     fun init(context: Context) {
+        if (::db.isInitialized) return
         app = context.applicationContext
         filesDir.mkdirs()
         booksDir.mkdirs()
         coversDir.mkdirs()
         assetsDir.mkdirs()
         statesDir.mkdirs()
-        library = readJson(libraryFile, LibraryData::class.java) ?: LibraryData()
-        settings = readJson(settingsFile, ReaderSettings::class.java) ?: ReaderSettings()
+        db = MoYueDatabase(app)
+
+        if (!db.isMigrated()) {
+            val legacyLib = readJson(libraryFile, LibraryData::class.java) ?: LibraryData()
+            val legacySettings = sanitizeSettings(readJson(settingsFile, ReaderSettings::class.java))
+            val legacyStates = mutableMapOf<String, BookState>()
+            val stateFiles = statesDir.listFiles().orEmpty().filter { it.isFile && it.extension == "json" }
+            for (sf in stateFiles) {
+                val bookId = sf.nameWithoutExtension
+                val st = readJson(sf, BookState::class.java)
+                if (st != null && bookId.isNotBlank()) {
+                    legacyStates[bookId] = sanitizeBookState(st)
+                }
+            }
+            // Safe safeguard in case library JSON had duplicate IDs or null fields
+            val cleanLib = LibraryData(
+                books = legacyLib.books.orEmpty().filterNotNull().distinctBy { it.id }.toMutableList(),
+                folders = legacyLib.folders.orEmpty().filterNotNull().distinctBy { it.id }.toMutableList()
+            )
+            db.migrateFromLegacy(cleanLib, legacySettings, legacyStates)
+        }
+
+        library = LibraryData(
+            books = db.loadAllBooks(),
+            folders = db.loadAllFolders()
+        )
+        val settingsJson = db.loadSettingsJson()
+        val parsedSettings = runCatching {
+            if (!settingsJson.isNullOrBlank()) gson.fromJson(settingsJson, ReaderSettings::class.java) else null
+        }.getOrNull()
+        settings = sanitizeSettings(parsedSettings)
     }
 
     private fun <T> readJson(file: File, clazz: Class<T>): T? {
@@ -46,22 +84,73 @@ object Store {
         }.getOrNull()
     }
 
-    private fun writeJsonAsync(file: File, value: Any) {
-        val json = gson.toJson(value)
-        ioExecutor.execute {
-            runCatching { writeTextAtomic(file, json) }
+    /**
+     * 真正的 POSIX 原子写：写临时文件 -> fsync 刷盘 -> 直接 renameTo 覆盖（绝不先 delete 目标文件）。
+     */
+    fun writeTextAtomic(file: File, text: String) {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        FileOutputStream(tmp).use { fos ->
+            fos.write(text.toByteArray(Charsets.UTF_8))
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmp.renameTo(file)) {
+            file.writeBytes(tmp.readBytes())
+            tmp.delete()
         }
     }
 
-    private fun writeTextAtomic(file: File, text: String) {
-        file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(text)
-        if (file.exists()) file.delete()
-        if (!tmp.renameTo(file)) {
-            file.writeText(tmp.readText())
-            tmp.delete()
-        }
+    @Synchronized
+    fun sanitizeSettings(raw: ReaderSettings?): ReaderSettings {
+        val d = ReaderSettings()
+        if (raw == null) return d
+        @Suppress("USELESS_ELVIS", "UNNECESSARY_SAFE_CALL")
+        return ReaderSettings(
+            fontSize = if (raw.fontSize in 10f..48f) raw.fontSize else d.fontSize,
+            lineHeight = if (raw.lineHeight in 1.0f..3.5f) raw.lineHeight else d.lineHeight,
+            letterSpacing = if (raw.letterSpacing in -1f..6f) raw.letterSpacing else d.letterSpacing,
+            imageScale = if (raw.imageScale in 25..200) raw.imageScale else d.imageScale,
+            marginH = if (raw.marginH in 0..80) raw.marginH else d.marginH,
+            marginV = if (raw.marginV in 0..120) raw.marginV else d.marginV,
+            fontFamily = raw.fontFamily?.takeIf { it.isNotBlank() } ?: d.fontFamily,
+            textColor = raw.textColor?.takeIf { it.isNotBlank() } ?: d.textColor,
+            backgroundColor = raw.backgroundColor?.takeIf { it.isNotBlank() } ?: d.backgroundColor,
+            themeId = raw.themeId?.takeIf { it.isNotBlank() } ?: d.themeId,
+            justify = raw.justify,
+            textIndent = raw.textIndent,
+            paragraphSpacing = if (raw.paragraphSpacing in 0f..2.5f) raw.paragraphSpacing else d.paragraphSpacing,
+            readingMode = raw.readingMode?.takeIf { it == "page" || it == "scroll" } ?: d.readingMode,
+            scrollChapterNav = raw.scrollChapterNav,
+            edgeBrightnessGesture = raw.edgeBrightnessGesture,
+            pinchFontSizeGesture = raw.pinchFontSizeGesture,
+            nativeTxtEngine = raw.nativeTxtEngine,
+            hideSystemBars = raw.hideSystemBars,
+            brightness = if (raw.brightness in 0f..1f || raw.brightness == -1f) raw.brightness else d.brightness,
+            pageAnimation = raw.pageAnimation,
+            keepScreenOn = raw.keepScreenOn,
+            tapActions = raw.tapActions?.takeIf { it.size == 9 }?.toMutableList() ?: ReaderSettings.defaultTaps(),
+            tapZoneEnabled = raw.tapZoneEnabled,
+            swipePageTurn = raw.swipePageTurn,
+            volumeKeyPageTurn = raw.volumeKeyPageTurn,
+            showFooterInfo = raw.showFooterInfo,
+            pdfNightInvert = raw.pdfNightInvert,
+            pdfAutoCrop = raw.pdfAutoCrop,
+            customFontPath = raw.customFontPath ?: "",
+            customFontName = raw.customFontName ?: "",
+            shelfSort = raw.shelfSort?.takeIf { it.isNotBlank() } ?: d.shelfSort,
+            shelfViewMode = raw.shelfViewMode?.takeIf { it.isNotBlank() } ?: d.shelfViewMode,
+            appThemeMode = raw.appThemeMode?.takeIf { it.isNotBlank() } ?: d.appThemeMode
+        )
+    }
+
+    @Suppress("USELESS_ELVIS")
+    private fun sanitizeBookState(raw: BookState?): BookState {
+        if (raw == null) return BookState()
+        val p = raw.progress ?: Progress()
+        val cleanNotes = raw.notes.orEmpty().filterNotNull().toMutableList()
+        val cleanBookmarks = raw.bookmarks.orEmpty().filterNotNull().toMutableList()
+        return BookState(progress = p, notes = cleanNotes, bookmarks = cleanBookmarks)
     }
 
     @Synchronized
@@ -70,16 +159,52 @@ object Store {
         return library!!
     }
 
+    /** 线程安全的书籍列表快照（只读拷贝，供 UI / IO 线程安全遍历）。 */
+    @Synchronized
+    fun allBooks(): List<Book> = library().books.toList()
+
+    /** 线程安全的文件夹列表快照（只读拷贝）。 */
+    @Synchronized
+    fun allFolders(): List<Folder> = library().folders.toList()
+
+    @Synchronized
+    fun hasDuplicateBook(displayName: String, sizeBytes: Long, contentHash: String = ""): Boolean =
+        library().books.any {
+            (contentHash.isNotBlank() && it.contentHash.isNotBlank() && it.contentHash == contentHash) ||
+                (it.importedFileName == displayName && (sizeBytes <= 0 || it.sizeBytes == sizeBytes))
+        }
+
     @Synchronized
     fun saveLibrary() {
-        writeJsonAsync(libraryFile, library())
+        val booksCopy = library().books.map { it.copy() }
+        ioExecutor.execute { runCatching { db.upsertBooks(booksCopy) } }
+    }
+
+    /**
+     * 原子化查重并入库（文件名+大小 或 文件内容 SHA-256 指纹），杜绝重命名重复导入与并发 TOCTOU。
+     */
+    @Synchronized
+    fun addBookIfAbsent(book: Book, displayName: String, sizeBytes: Long): Boolean {
+        val dup = library().books.any {
+            it.id != book.id && (
+                (book.contentHash.isNotBlank() && it.contentHash.isNotBlank() && it.contentHash == book.contentHash) ||
+                    (it.importedFileName == displayName && (sizeBytes <= 0 || it.sizeBytes == sizeBytes))
+                )
+        }
+        if (dup) return false
+        library().books.removeAll { it.id == book.id }
+        library().books.add(book)
+        val snapshot = book.copy()
+        ioExecutor.execute { runCatching { db.upsertBook(snapshot) } }
+        return true
     }
 
     @Synchronized
     fun addBook(book: Book) {
         library().books.removeAll { it.id == book.id }
         library().books.add(book)
-        saveLibrary()
+        val snapshot = book.copy()
+        ioExecutor.execute { runCatching { db.upsertBook(snapshot) } }
     }
 
     @Synchronized
@@ -87,18 +212,21 @@ object Store {
         val list = library().books
         val idx = list.indexOfFirst { it.id == book.id }
         if (idx >= 0) list[idx] = book else list.add(book)
-        saveLibrary()
+        val snapshot = book.copy()
+        ioExecutor.execute { runCatching { db.upsertBook(snapshot) } }
     }
 
     @Synchronized
     fun updateBooks(books: Collection<Book>) {
         if (books.isEmpty()) return
         val list = library().books
+        val snapshots = ArrayList<Book>(books.size)
         for (book in books) {
             val idx = list.indexOfFirst { it.id == book.id }
             if (idx >= 0) list[idx] = book else list.add(book)
+            snapshots.add(book.copy())
         }
-        saveLibrary()
+        ioExecutor.execute { runCatching { db.upsertBooks(snapshots) } }
     }
 
     @Synchronized
@@ -106,10 +234,12 @@ object Store {
         val book = library().books.firstOrNull { it.id == id }
         if (book != null) {
             library().books.remove(book)
-            saveLibrary()
         }
         stateCache.remove(id)
-        ioExecutor.execute { runCatching { File(statesDir, "$id.json").delete() } }
+        ioExecutor.execute {
+            runCatching { db.deleteBooks(listOf(id)) }
+            runCatching { File(statesDir, "$id.json").delete() }
+        }
         return book
     }
 
@@ -120,15 +250,11 @@ object Store {
         val removed = library().books.filter { it.id in idSet }
         if (removed.isNotEmpty()) {
             library().books.removeAll { it.id in idSet }
-            saveLibrary()
         }
-        for (id in idSet) {
-            stateCache.remove(id)
-        }
+        for (id in idSet) stateCache.remove(id)
         ioExecutor.execute {
-            for (id in idSet) {
-                runCatching { File(statesDir, "$id.json").delete() }
-            }
+            runCatching { db.deleteBooks(idSet) }
+            for (id in idSet) runCatching { File(statesDir, "$id.json").delete() }
         }
         return removed
     }
@@ -144,7 +270,8 @@ object Store {
         if (library().folders.any { it.parentId == parentId && it.name.equals(clean, true) }) return null
         val folder = Folder(UUID.randomUUID().toString(), clean, parentId)
         library().folders.add(folder)
-        saveLibrary()
+        val snapshot = folder.copy()
+        ioExecutor.execute { runCatching { db.upsertFolder(snapshot) } }
         return folder
     }
 
@@ -158,7 +285,8 @@ object Store {
             }
         ) return false
         folder.name = clean
-        saveLibrary()
+        val snapshot = folder.copy()
+        ioExecutor.execute { runCatching { db.upsertFolder(snapshot) } }
         return true
     }
 
@@ -172,7 +300,8 @@ object Store {
         collect(id)
         library().folders.removeAll { it.id in ids }
         library().books.filter { it.folderId in ids }.forEach { it.folderId = null }
-        saveLibrary()
+        val idsCopy = ids.toList()
+        ioExecutor.execute { runCatching { db.deleteFoldersAndDetachBooks(idsCopy) } }
     }
 
     @Synchronized
@@ -200,7 +329,7 @@ object Store {
         var current = folders.firstOrNull { it.id == id }
         while (current?.parentId != null && depth < 20) {
             depth++
-            val parentId = current?.parentId ?: break
+            val parentId = current.parentId ?: break
             current = folders.firstOrNull { it.id == parentId }
         }
         return depth
@@ -228,23 +357,27 @@ object Store {
 
     @Synchronized
     fun saveSettings() {
-        writeJsonAsync(settingsFile, settings())
+        val snapshot = sanitizeSettings(settings()).copy(tapActions = settings().tapActions.toMutableList())
+        ioExecutor.execute { runCatching { db.saveSettings(snapshot) } }
     }
 
     @Synchronized
     fun state(bookId: String): BookState {
         stateCache[bookId]?.let { return it }
-        val state = runCatching {
-            val file = File(statesDir, "$bookId.json")
-            if (file.exists()) gson.fromJson(file.readText(), BookState::class.java) else null
-        }.getOrNull() ?: BookState()
-        stateCache[bookId] = state
-        return state
+        val loaded = runCatching { db.loadState(bookId) }.getOrElse { BookState() }
+        stateCache[bookId] = loaded
+        return loaded
     }
 
     @Synchronized
     fun saveState(bookId: String) {
-        stateCache[bookId]?.let { writeJsonAsync(File(statesDir, "$bookId.json"), it) }
+        val st = stateCache[bookId] ?: return
+        val snapshot = BookState(
+            progress = st.progress.copy(),
+            notes = st.notes.map { it.copy() }.toMutableList(),
+            bookmarks = st.bookmarks.map { it.copy() }.toMutableList()
+        )
+        ioExecutor.execute { runCatching { db.saveState(bookId, snapshot) } }
     }
 
     fun flush(timeoutMs: Long = 1500L) {
@@ -258,15 +391,16 @@ object Store {
         val title: String = "",
         val importedFileName: String = "",
         val folderName: String = "",
+        val folderId: String? = null,
         val state: BookState = BookState()
     )
 
     data class BackupBundle(
-        val version: Int = 1,
+        val version: Int = 2,
         val exportedAt: Long = System.currentTimeMillis(),
-        val settings: ReaderSettings = ReaderSettings(),
-        val folders: List<Folder> = emptyList(),
-        val books: List<BookStateSnapshot> = emptyList()
+        val settings: ReaderSettings? = null,
+        val folders: List<Folder>? = null,
+        val books: List<BookStateSnapshot>? = null
     )
 
     @Synchronized
@@ -279,11 +413,13 @@ object Store {
                 title = book.title,
                 importedFileName = book.importedFileName,
                 folderName = book.folderId?.let { folderNames[it] }.orEmpty(),
+                folderId = book.folderId,
                 state = state(book.id)
             )
         }
         return gson.toJson(
             BackupBundle(
+                version = 2,
                 settings = settings(),
                 folders = lib.folders.toList(),
                 books = snapshots
@@ -293,75 +429,131 @@ object Store {
 
     @Synchronized
     fun restoreBackupJson(json: String): Pair<Int, Int> {
-        val bundle = gson.fromJson(json, BackupBundle::class.java)
+        val bundle = runCatching { gson.fromJson(json, BackupBundle::class.java) }.getOrNull()
             ?: throw IllegalArgumentException("备份文件格式无效")
-        // Restore settings
-        val target = settings()
-        val src = bundle.settings
-        target.fontSize = src.fontSize
-        target.lineHeight = src.lineHeight
-        target.letterSpacing = src.letterSpacing
-        target.imageScale = src.imageScale
-        target.marginH = src.marginH
-        target.marginV = src.marginV
-        target.fontFamily = src.fontFamily
-        target.textColor = src.textColor
-        target.backgroundColor = src.backgroundColor
-        target.themeId = src.themeId
-        target.justify = src.justify
-        target.hideSystemBars = src.hideSystemBars
-        target.brightness = src.brightness
-        target.pageAnimation = src.pageAnimation
-        target.keepScreenOn = src.keepScreenOn
-        target.ttsSpeed = src.ttsSpeed
-        if (src.tapActions.size == 9) target.tapActions = src.tapActions.toMutableList()
-        target.tapZoneEnabled = src.tapZoneEnabled
-        target.swipePageTurn = src.swipePageTurn
-        target.volumeKeyPageTurn = src.volumeKeyPageTurn
-        target.showFooterInfo = src.showFooterInfo
-        target.pdfNightInvert = src.pdfNightInvert
-        target.shelfSort = src.shelfSort.ifBlank { "recent" }
-        target.shelfViewMode = src.shelfViewMode.ifBlank { "grid" }
-        target.appThemeMode = src.appThemeMode.ifBlank { "system" }
-        saveSettings()
 
-        // Merge folders by name if missing
+        // Restore settings safely with default fallback for missing/invalid fields
+        if (bundle.settings != null) {
+            val clean = sanitizeSettings(bundle.settings)
+            val target = settings()
+            target.fontSize = clean.fontSize
+            target.lineHeight = clean.lineHeight
+            target.letterSpacing = clean.letterSpacing
+            target.imageScale = clean.imageScale
+            target.marginH = clean.marginH
+            target.marginV = clean.marginV
+            target.fontFamily = clean.fontFamily
+            target.textColor = clean.textColor
+            target.backgroundColor = clean.backgroundColor
+            target.themeId = clean.themeId
+            target.justify = clean.justify
+            target.textIndent = clean.textIndent
+            target.paragraphSpacing = clean.paragraphSpacing
+            target.readingMode = clean.readingMode
+            target.scrollChapterNav = clean.scrollChapterNav
+            target.edgeBrightnessGesture = clean.edgeBrightnessGesture
+            target.pinchFontSizeGesture = clean.pinchFontSizeGesture
+            target.nativeTxtEngine = clean.nativeTxtEngine
+            target.hideSystemBars = clean.hideSystemBars
+            target.brightness = clean.brightness
+            target.pageAnimation = clean.pageAnimation
+            target.keepScreenOn = clean.keepScreenOn
+            target.tapActions = clean.tapActions.toMutableList()
+            target.tapZoneEnabled = clean.tapZoneEnabled
+            target.swipePageTurn = clean.swipePageTurn
+            target.volumeKeyPageTurn = clean.volumeKeyPageTurn
+            target.showFooterInfo = clean.showFooterInfo
+            target.pdfNightInvert = clean.pdfNightInvert
+            target.pdfAutoCrop = clean.pdfAutoCrop
+            target.shelfSort = clean.shelfSort
+            target.shelfViewMode = clean.shelfViewMode
+            target.appThemeMode = clean.appThemeMode
+            saveSettings()
+        }
+
+        // Merge folders top-down and remap old folder IDs -> local IDs so subfolders never become orphaned
         val lib = library()
-        for (f in bundle.folders) {
-            if (lib.folders.none { it.id == f.id || (it.parentId == f.parentId && it.name.equals(f.name, true)) }) {
-                lib.folders.add(f)
+        val folderIdRemap = mutableMapOf<String, String>()
+        val incomingFolders = bundle.folders.orEmpty().filterNotNull().filter { it.id.isNotBlank() && it.name.isNotBlank() }
+        val remaining = incomingFolders.toMutableList()
+        var progress = true
+        val newFoldersToPersist = mutableListOf<Folder>()
+        while (remaining.isNotEmpty() && progress) {
+            progress = false
+            val iter = remaining.iterator()
+            while (iter.hasNext()) {
+                val f = iter.next()
+                val rawParent = f.parentId
+                if (rawParent != null && !folderIdRemap.containsKey(rawParent) && lib.folders.none { it.id == rawParent }) {
+                    continue
+                }
+                val mappedParent = when {
+                    rawParent == null -> null
+                    folderIdRemap.containsKey(rawParent) -> folderIdRemap[rawParent]
+                    else -> rawParent
+                }
+                val existing = lib.folders.firstOrNull {
+                    it.id == f.id || (it.parentId == mappedParent && it.name.equals(f.name.trim(), true))
+                }
+                if (existing != null) {
+                    folderIdRemap[f.id] = existing.id
+                } else {
+                    val created = Folder(f.id, f.name.trim(), mappedParent, f.createdAt)
+                    lib.folders.add(created)
+                    newFoldersToPersist.add(created.copy())
+                    folderIdRemap[f.id] = created.id
+                }
+                iter.remove()
+                progress = true
+            }
+        }
+        if (newFoldersToPersist.isNotEmpty()) {
+            ioExecutor.execute {
+                for (f in newFoldersToPersist) runCatching { db.upsertFolder(f) }
             }
         }
 
-        // Restore matched books' progress, notes, bookmarks
+        // Restore matched books' progress, notes, bookmarks, and folder assignment
         var matchedBooks = 0
         var restoredNotes = 0
-        for (snap in bundle.books) {
-            val book = lib.books.firstOrNull { it.id == snap.bookId }
+        val updatedBooks = mutableListOf<Book>()
+        for (snap in bundle.books.orEmpty().filterNotNull()) {
+            val book = lib.books.firstOrNull { snap.bookId.isNotBlank() && it.id == snap.bookId }
                 ?: lib.books.firstOrNull { snap.importedFileName.isNotBlank() && it.importedFileName == snap.importedFileName }
                 ?: lib.books.firstOrNull { snap.title.isNotBlank() && it.title == snap.title }
                 ?: continue
+            val incomingState = sanitizeBookState(snap.state)
             val st = state(book.id)
-            if (snap.state.progress.updatedAt >= st.progress.updatedAt) {
-                st.progress = snap.state.progress
-                book.lastPage = snap.state.progress.page.coerceAtLeast(1)
-                book.readingPercent = (snap.state.progress.percent * 100).toInt().coerceIn(0, 100)
+            if (incomingState.progress.updatedAt >= st.progress.updatedAt) {
+                st.progress = incomingState.progress
+                book.lastPage = incomingState.progress.page.coerceAtLeast(1)
+                book.readingPercent = (incomingState.progress.percent * 100).toInt().coerceIn(0, 100)
+            }
+            val mappedFolder = snap.folderId?.let { folderIdRemap[it] ?: it.takeIf { fid -> lib.folders.any { f -> f.id == fid } } }
+                ?: snap.folderName.takeIf { it.isNotBlank() }?.let { fn ->
+                    lib.folders.firstOrNull { it.name.equals(fn, true) }?.id
+                }
+            if (mappedFolder != null && book.folderId == null) {
+                book.folderId = mappedFolder
             }
             val existingNoteIds = st.notes.map { it.id }.toMutableSet()
-            for (n in snap.state.notes) {
+            for (n in incomingState.notes) {
                 if (existingNoteIds.add(n.id)) {
                     st.notes.add(n)
                     restoredNotes++
                 }
             }
             val existingBmIds = st.bookmarks.map { it.id }.toMutableSet()
-            for (bm in snap.state.bookmarks) {
+            for (bm in incomingState.bookmarks) {
                 if (existingBmIds.add(bm.id)) st.bookmarks.add(bm)
             }
             saveState(book.id)
+            updatedBooks.add(book.copy())
             matchedBooks++
         }
-        saveLibrary()
+        if (updatedBooks.isNotEmpty()) {
+            ioExecutor.execute { runCatching { db.upsertBooks(updatedBooks) } }
+        }
         return matchedBooks to restoredNotes
     }
 
@@ -369,13 +561,13 @@ object Store {
         appendLine("# 《${book.title}》阅读笔记")
         appendLine()
         appendLine("- 作者：${book.author.ifBlank { "未知作者" }}")
-        appendLine("- 导出时间：${com.moyue.reader.util.Fmt.date(System.currentTimeMillis())}")
+        appendLine("- 导出时间：${Fmt.date(System.currentTimeMillis())}")
         appendLine("- 笔记数：${state.notes.size} 条 · 书签数：${state.bookmarks.size} 个")
         appendLine()
         if (state.notes.isNotEmpty()) {
             appendLine("## 笔记")
             appendLine()
-            for (n in state.notes.sortedBy { it.chapterIndex * 100000 + it.startOffset }) {
+            for (n in state.notes.sortedWith(compareBy({ it.chapterIndex }, { it.startOffset }))) {
                 val loc = n.chapterTitle.ifBlank { "第 ${n.chapterIndex + 1} 章" }
                 appendLine("### $loc${if (n.page > 0) " · 第 ${n.page} 页" else ""}")
                 if (n.selectedText.isNotBlank()) {
@@ -393,6 +585,102 @@ object Store {
                 appendLine("- **${bm.title.ifBlank { "书签" }}**（第 ${bm.page} 页）：${bm.preview}")
             }
             appendLine()
+        }
+    }
+
+    fun recordReadingSession(seconds: Long) {
+        if (seconds < 5L) return
+        val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            .format(java.util.Date())
+        ioExecutor.execute {
+            runCatching { db.addReadingSeconds(day, seconds.coerceAtMost(6 * 3600L)) }
+        }
+    }
+
+    data class ReadingSummary(
+        val todaySeconds: Long,
+        val totalSeconds: Long,
+        val streakDays: Int,
+        val finishedBooks: Int,
+        val totalBooks: Int
+    )
+
+    @Synchronized
+    fun readingSummary(): ReadingSummary {
+        val stats = runCatching { db.loadReadingStats() }.getOrDefault(emptyMap())
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+        val cal = java.util.Calendar.getInstance()
+        val todayKey = fmt.format(cal.time)
+        val todaySeconds = stats[todayKey] ?: 0L
+        val totalSeconds = stats.values.sum()
+        var streak = 0
+        val checkCal = java.util.Calendar.getInstance()
+        if ((stats[todayKey] ?: 0L) < 60L) {
+            checkCal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+        }
+        while (streak < 3650) {
+            val k = fmt.format(checkCal.time)
+            if ((stats[k] ?: 0L) >= 60L) {
+                streak++
+                checkCal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+            } else {
+                break
+            }
+        }
+        val books = library().books
+        return ReadingSummary(
+            todaySeconds = todaySeconds,
+            totalSeconds = totalSeconds,
+            streakDays = streak,
+            finishedBooks = books.count { it.readingPercent >= 99 },
+            totalBooks = books.size
+        )
+    }
+
+    @Synchronized
+    fun allNotesGrouped(): List<Pair<Book, Note>> {
+        val booksById = library().books.associateBy { it.id }
+        return runCatching { db.loadAllNotesWithBookId() }
+            .getOrDefault(emptyList())
+            .mapNotNull { (bookId, note) ->
+                val book = booksById[bookId] ?: return@mapNotNull null
+                book to note
+            }
+    }
+
+    fun exportAllNotesMarkdown(): String = buildString {
+        val all = allNotesGrouped()
+        appendLine("# 墨阅全部读书笔记")
+        appendLine()
+        appendLine("- 导出时间：${Fmt.date(System.currentTimeMillis())}")
+        appendLine("- 共计：${all.size} 条笔记")
+        appendLine()
+        for ((book, group) in all.groupBy { it.first }) {
+            appendLine("## 《${book.title}》")
+            appendLine()
+            for ((_, n) in group.sortedWith(compareBy({ it.second.chapterIndex }, { it.second.startOffset }))) {
+                val loc = n.chapterTitle.ifBlank { "第 ${n.chapterIndex + 1} 章" }
+                appendLine("### $loc${if (n.page > 0) " · 第 ${n.page} 页" else ""}")
+                if (n.selectedText.isNotBlank()) {
+                    appendLine("> ${n.selectedText.replace("\n", "\n> ")}")
+                    appendLine()
+                }
+                appendLine(n.content)
+                appendLine()
+            }
+        }
+    }
+
+    fun clearBookCacheOnly(bookId: String) {
+        BookCache.evict(bookId)
+        ioExecutor.execute {
+            runCatching { File(cacheDir, "$bookId.json").delete() }
+            runCatching { File(cacheDir, "$bookId.html").delete() }
+            runCatching { File(cacheDir, "$bookId.meta.json").delete() }
+            runCatching { File(cacheDir, "$bookId.chapters.bin").delete() }
+            runCatching { File(cacheDir, "layout_$bookId.json").delete() }
+            runCatching { File(cacheDir, "preview_$bookId.webp").delete() }
+            runCatching { File(cacheDir, "preview_$bookId.meta").delete() }
         }
     }
 

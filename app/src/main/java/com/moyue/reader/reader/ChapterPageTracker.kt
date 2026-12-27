@@ -57,8 +57,9 @@ class ChapterPageTracker(
         exact[chapterIndex] = true
 
         val len = textLengths[chapterIndex]
-        if (len >= 120) {
-            val cpp = (len.toFloat() / safePages).coerceIn(120f, 3500f)
+        // Only recalibrate global chars-per-page from substantial chapters so a short preface doesn't skew estimates.
+        if (len >= 1200 || safePages >= 2) {
+            val cpp = (len.toFloat() / safePages).coerceIn(220f, 3500f)
             estimateNonExact(cpp)
         }
         recomputeStarts()

@@ -61,7 +61,8 @@ object ReaderAssets {
                     "id" to it.id,
                     "chapterIndex" to it.chapterIndex,
                     "startOffset" to it.startOffset,
-                    "endOffset" to it.endOffset
+                    "endOffset" to it.endOffset,
+                    "color" to it.color.ifBlank { "yellow" }
                 )
             },
             "target" to target
@@ -91,7 +92,8 @@ object ReaderAssets {
             "id" to it.id,
             "chapterIndex" to it.chapterIndex,
             "startOffset" to it.startOffset,
-            "endOffset" to it.endOffset
+            "endOffset" to it.endOffset,
+            "color" to it.color.ifBlank { "yellow" }
         )
     }).replace("</", "<\\/")
 
@@ -100,7 +102,8 @@ object ReaderAssets {
         if (path.isBlank()) return ""
         val f = File(path)
         if (!f.isFile) return ""
-        return "https://appassets.androidplatform.net/fonts/${Uri.encode(f.name)}"
+        val ver = "${f.lastModified()}_${f.length()}"
+        return "https://appassets.androidplatform.net/fonts/${Uri.encode(f.name)}?v=$ver"
     }
 
     private fun styleMap(settings: ReaderSettings): Map<String, Any> {
@@ -119,6 +122,11 @@ object ReaderAssets {
             "accent" to theme.accent,
             "paperTexture" to theme.paperTexture,
             "justify" to settings.justify,
+            "textIndent" to settings.textIndent,
+            "paragraphSpacing" to settings.paragraphSpacing,
+            "readingMode" to settings.readingMode,
+            "scrollChapterNav" to settings.scrollChapterNav,
+            "swipeEnabled" to settings.swipePageTurn,
             "animate" to settings.pageAnimation,
             "themeId" to settings.themeId
         )
@@ -140,6 +148,11 @@ object ReaderAssets {
         obj.put("accent", theme.accent)
         obj.put("paperTexture", theme.paperTexture)
         obj.put("justify", settings.justify)
+        obj.put("textIndent", settings.textIndent)
+        obj.put("paragraphSpacing", settings.paragraphSpacing)
+        obj.put("readingMode", settings.readingMode)
+        obj.put("scrollChapterNav", settings.scrollChapterNav)
+        obj.put("swipeEnabled", settings.swipePageTurn)
         obj.put("animate", settings.pageAnimation)
         obj.put("themeId", settings.themeId)
         return obj.toString()

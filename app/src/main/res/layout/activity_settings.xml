@@ -12,6 +12,7 @@
         android:layout_height="?attr/actionBarSize"
         android:background="@color/paper"
         app:navigationIcon="@drawable/ic_back"
+        app:navigationIconTint="@color/ink"
         app:title="@string/settings_title"
         app:titleTextColor="@color/ink" />
 
@@ -118,6 +119,14 @@
                 android:textColor="@color/ink"
                 android:textSize="16sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/aboutVersion"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:textColor="@color/muted"
+                android:textSize="11sp" />
 
             <TextView
                 android:layout_width="match_parent"

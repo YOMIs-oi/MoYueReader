@@ -81,6 +81,8 @@
     setVar('--fs', (cfg.fontSize || 19) + 'px');
     setVar('--lh', String(cfg.lineHeight || 1.75));
     setVar('--ls', (cfg.letterSpacing || 0) + 'px');
+    setVar('--ps', (cfg.paragraphSpacing != null ? cfg.paragraphSpacing : 0.72) + 'em');
+    setVar('--indent', cfg.textIndent === false ? '0' : '2em');
     setVar('--fg', cfg.textColor || '#332d25');
     setVar('--bg', cfg.backgroundColor || '#f4ead6');
     setVar('--accent', cfg.accent || '#8a6a45');
@@ -89,10 +91,19 @@
       : (cfg.fontFamily === 'custom' && customFontUrl ? '"MoYueCustom", serif' : 'serif');
     setVar('--font', fontStack);
     setVar('--imgw', (cfg.imageScale || 100) + '%');
+    var scroll = cfg.readingMode === 'scroll';
+    document.documentElement.classList.toggle('scroll-mode', scroll);
+    document.body.classList.toggle('scroll-mode', scroll);
+    document.body.classList.toggle('show-scroll-nav', scroll && cfg.scrollChapterNav !== false);
     document.body.classList.toggle('no-justify', !cfg.justify);
+    document.body.classList.toggle('no-indent', cfg.textIndent === false);
     document.body.classList.toggle('no-anim', !cfg.animate);
     document.body.classList.toggle('paper-texture', !!cfg.paperTexture);
     if (grainEl) grainEl.style.display = cfg.paperTexture ? 'block' : 'none';
+  }
+
+  function isScrollMode() {
+    return cfg && cfg.readingMode === 'scroll';
   }
 
   function measureChapter() {
@@ -103,8 +114,23 @@
     var w = Math.max(80, vw - mh * 2);
     var h = Math.max(80, vh - mv * 2);
     bookEl.style.width = w + 'px';
-    bookEl.style.height = h + 'px';
     bookEl.style.margin = mv + 'px ' + mh + 'px';
+    if (isScrollMode()) {
+      bookEl.style.height = 'auto';
+      bookEl.style.columnWidth = 'auto';
+      bookEl.style.webkitColumnWidth = 'auto';
+      bookEl.style.transition = 'none';
+      bookEl.style.transform = 'none';
+      void bookEl.offsetHeight;
+      pageWidth = Math.max(1, vh);
+      var totalH = Math.max(vh, document.documentElement.scrollHeight || document.body.scrollHeight || vh);
+      chapterPages = Math.max(1, Math.ceil(totalH / Math.max(1, vh)));
+      anchorCache.clear();
+      current = clamp(current, 0, chapterPages - 1);
+      return;
+    }
+    window.scrollTo(0, 0);
+    bookEl.style.height = h + 'px';
     bookEl.style.columnWidth = w + 'px';
     bookEl.style.webkitColumnWidth = w + 'px';
     bookEl.style.transition = 'none';
@@ -131,6 +157,20 @@
     page = clamp(page, 0, chapterPages - 1);
     var changed = page !== current;
     current = page;
+    if (isScrollMode()) {
+      var y = current * Math.max(1, window.innerHeight * 0.92);
+      if (animate && cfg.animate) {
+        window.scrollTo({ top: y, behavior: 'smooth' });
+      } else {
+        window.scrollTo(0, y);
+      }
+      if (changed) {
+        var selS = window.getSelection();
+        if (selS && selS.rangeCount > 0) selS.removeAllRanges();
+      }
+      notifyPage();
+      return;
+    }
     if (animate && cfg.animate) {
       bookEl.style.transition = '';
     } else {
@@ -253,16 +293,42 @@
     return null;
   }
 
+  function pageFromRect(rect) {
+    if (!rect || !(rect.width > 0 || rect.height > 0)) return -1;
+    if (isScrollMode()) {
+      var absTop = rect.top + (window.scrollY || 0);
+      var step = Math.max(1, window.innerHeight * 0.92);
+      return clamp(Math.floor(Math.max(0, absTop) / step), 0, chapterPages - 1);
+    }
+    var left = bookEl.getBoundingClientRect().left;
+    return clamp(Math.floor((rect.left - left) / pageWidth + 0.02), 0, chapterPages - 1);
+  }
+
   function pageForOffset(offset) {
     if (!chapterEl) return 0;
-    var range = rangeAtOffset(chapterEl, Math.max(0, offset | 0));
+    var safeOffset = Math.max(0, offset | 0);
+    var nodes = textNodesOf(chapterEl);
+    var totalLen = 0;
+    for (var t = 0; t < nodes.length; t++) totalLen += nodes[t].nodeValue ? nodes[t].nodeValue.length : 0;
+    if (totalLen === 0) return 0;
+    if (safeOffset >= totalLen) return chapterPages - 1;
+    var range = rangeAtOffset(chapterEl, safeOffset);
     if (!range) return 0;
-    bookEl.style.transition = 'none';
-    bookEl.style.transform = 'translateX(0)';
-    var rect = range.getBoundingClientRect();
-    if (rect && (rect.width > 0 || rect.height > 0)) {
-      var left = bookEl.getBoundingClientRect().left;
-      return clamp(Math.floor((rect.left - left) / pageWidth + 0.02), 0, chapterPages - 1);
+    if (!isScrollMode()) {
+      bookEl.style.transition = 'none';
+      bookEl.style.transform = 'translateX(0)';
+    }
+    var p = pageFromRect(range.getBoundingClientRect());
+    if (p >= 0) return p;
+    var rects = range.getClientRects ? range.getClientRects() : null;
+    if (rects && rects.length > 0) {
+      p = pageFromRect(rects[0]);
+      if (p >= 0) return p;
+    }
+    var fallbackEl = range.startContainer && range.startContainer.parentElement;
+    if (fallbackEl && fallbackEl !== bookEl) {
+      p = pageFromRect(fallbackEl.getBoundingClientRect());
+      if (p >= 0) return p;
     }
     return 0;
   }
@@ -280,12 +346,15 @@
       if (all && chapterEl.contains(all)) el = all;
     }
     if (!el) return 0;
-    bookEl.style.transition = 'none';
-    bookEl.style.transform = 'translateX(0)';
-    var rect = el.getBoundingClientRect();
-    var left = bookEl.getBoundingClientRect().left;
-    if (rect && (rect.width > 0 || rect.height > 0)) {
-      return clamp(Math.floor((rect.left - left) / pageWidth + 0.02), 0, chapterPages - 1);
+    if (!isScrollMode()) {
+      bookEl.style.transition = 'none';
+      bookEl.style.transform = 'translateX(0)';
+    }
+    var probe = el;
+    for (var depth = 0; depth < 6 && probe; depth++) {
+      var p = pageFromRect(probe.getBoundingClientRect());
+      if (p >= 0) return p;
+      probe = probe.nextElementSibling || (probe.parentElement !== chapterEl ? probe.parentElement : null);
     }
     return 0;
   }
@@ -317,7 +386,7 @@
     }
   }
 
-  function wrapOffsets(section, start, end, id) {
+  function wrapOffsets(section, start, end, id, color) {
     if (!(end > start)) return;
     var nodes = textNodesOf(section);
     var ranges = [];
@@ -331,6 +400,7 @@
       if (nEnd <= start || nStart >= end) continue;
       ranges.push({ node: node, nStart: nStart, nEnd: nEnd });
     }
+    var colorClass = (color === 'green' || color === 'blue' || color === 'pink') ? (' note-' + color) : '';
     for (var k = 0; k < ranges.length; k++) {
       var item = ranges[k];
       var localStart = Math.max(0, start - item.nStart);
@@ -341,7 +411,7 @@
       var remaining = localEnd - localStart;
       if (remaining < target.nodeValue.length) target.splitText(remaining);
       var mark = document.createElement('mark');
-      mark.className = 'note-mark' + (k === ranges.length - 1 ? ' note-end' : '');
+      mark.className = 'note-mark' + colorClass + (k === ranges.length - 1 ? ' note-end' : '');
       mark.dataset.note = id;
       target.parentNode.insertBefore(mark, target);
       mark.appendChild(target);
@@ -356,7 +426,7 @@
     if (!list.length) return;
     list.sort(function (a, b) { return (b.startOffset | 0) - (a.startOffset | 0); });
     list.forEach(function (n) {
-      wrapOffsets(chapterEl, Math.max(0, n.startOffset | 0), Math.max(0, n.endOffset | 0), n.id);
+      wrapOffsets(chapterEl, Math.max(0, n.startOffset | 0), Math.max(0, n.endOffset | 0), n.id, n.color);
     });
   }
 
@@ -398,8 +468,13 @@
       var endMark = document.createElement('span');
       endMark.id = 'book-end';
 
+      var nav = document.createElement('div');
+      nav.className = 'scroll-chapter-nav';
+      nav.innerHTML = '<div class="scroll-nav-btn" data-nav="-1">‹ 上一章</div><div class="scroll-nav-btn primary" data-nav="1">下一章 ›</div>';
+
       bookEl.innerHTML = '';
       bookEl.appendChild(sec);
+      bookEl.appendChild(nav);
       bookEl.appendChild(endMark);
       chapterEl = sec;
 
@@ -422,8 +497,14 @@
       lastInfo = '';
       ready = true;
       current = targetPage;
-      bookEl.style.transition = 'none';
-      bookEl.style.transform = 'translateX(' + (-current * pageWidth) + 'px)';
+      if (isScrollMode()) {
+        bookEl.style.transition = 'none';
+        bookEl.style.transform = 'none';
+        window.scrollTo(0, current * Math.max(1, window.innerHeight * 0.92));
+      } else {
+        bookEl.style.transition = 'none';
+        bookEl.style.transform = 'translateX(' + (-current * pageWidth) + 'px)';
+      }
       var sel = window.getSelection();
       if (sel && sel.rangeCount > 0) sel.removeAllRanges();
 
@@ -563,7 +644,7 @@
   function selectAll() {
     try {
       var range = document.createRange();
-      range.selectNodeContents(bookEl);
+      range.selectNodeContents(chapterEl || bookEl);
       var sel = window.getSelection();
       sel.removeAllRanges();
       sel.addRange(range);
@@ -574,7 +655,7 @@
     var sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
     var range = sel.getRangeAt(0);
-    var startSection = sectionOf(range.startContainer);
+    var startSection = sectionOf(range.startContainer) || chapterEl;
     if (!startSection) return null;
     var start = offsetWithin(startSection, range.startContainer, range.startOffset);
     var end = offsetWithin(startSection, range.endContainer, range.endOffset);
@@ -591,19 +672,6 @@
       page: current + 1,
       chapterTitle: chapterTitle
     };
-  }
-
-  function readText() {
-    if (!chapterEl) return JSON.stringify({ chapterIndex: chapterIndex, offset: 0, title: chapterTitle, text: '' });
-    var anchor = getAnchor();
-    var all = chapterEl.textContent || '';
-    var from = clamp(anchor.offset, 0, all.length);
-    return JSON.stringify({
-      chapterIndex: chapterIndex,
-      offset: from,
-      title: chapterTitle,
-      text: all.slice(from)
-    });
   }
 
   function watchImages() {
@@ -626,7 +694,104 @@
     scheduleRelayout();
   });
 
+  // Scroll mode progress sync
+  var scrollSyncTimer = null;
+  window.addEventListener('scroll', function () {
+    if (!ready || !isScrollMode()) return;
+    clearTimeout(scrollSyncTimer);
+    scrollSyncTimer = setTimeout(function () {
+      var vh = Math.max(1, window.innerHeight * 0.92);
+      var newPage = clamp(Math.floor((window.scrollY || 0) / vh + 0.15), 0, chapterPages - 1);
+      if (newPage !== current) {
+        current = newPage;
+        anchorCache.delete(current);
+        notifyPage();
+      }
+    }, 80);
+  }, { passive: true });
+
+  // Finger-tracking horizontal drag page turn in paged mode
+  var dragActive = false;
+  var dragDecided = false;
+  var dragHorizontal = false;
+  var dragStartX = 0;
+  var dragStartY = 0;
+  var dragStartAt = 0;
+  var dragDeltaX = 0;
+  document.addEventListener('touchstart', function (e) {
+    if (!ready || isScrollMode() || cfg.swipeEnabled === false || e.touches.length !== 1) {
+      dragActive = false;
+      return;
+    }
+    var sel = window.getSelection();
+    if (sel && !sel.isCollapsed) {
+      dragActive = false;
+      return;
+    }
+    dragActive = true;
+    dragDecided = false;
+    dragHorizontal = false;
+    dragStartX = e.touches[0].clientX;
+    dragStartY = e.touches[0].clientY;
+    dragStartAt = Date.now();
+    dragDeltaX = 0;
+  }, { passive: true });
+  document.addEventListener('touchmove', function (e) {
+    if (!dragActive || e.touches.length !== 1) {
+      dragActive = false;
+      return;
+    }
+    var sel = window.getSelection();
+    if (sel && !sel.isCollapsed) {
+      dragActive = false;
+      return;
+    }
+    var dx = e.touches[0].clientX - dragStartX;
+    var dy = e.touches[0].clientY - dragStartY;
+    if (!dragDecided) {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      dragDecided = true;
+      dragHorizontal = Math.abs(dx) > Math.abs(dy) * 1.25;
+    }
+    if (!dragHorizontal) return;
+    dragDeltaX = dx;
+    var damped = ((current === 0 && dx > 0) || (current === chapterPages - 1 && dx < 0))
+      ? dx * 0.25
+      : dx;
+    bookEl.style.transition = 'none';
+    bookEl.style.transform = 'translateX(' + (-current * pageWidth + damped) + 'px)';
+  }, { passive: true });
+  document.addEventListener('touchend', function () {
+    if (!dragActive || !dragHorizontal) {
+      dragActive = false;
+      return;
+    }
+    dragActive = false;
+    var elapsed = Math.max(1, Date.now() - dragStartAt);
+    var velocity = Math.abs(dragDeltaX) / elapsed;
+    var threshold = Math.min(84, pageWidth * 0.22);
+    if (Math.abs(dragDeltaX) > threshold || (Math.abs(dragDeltaX) > 32 && velocity > 0.45)) {
+      if (dragDeltaX < 0) nextPage();
+      else prevPage();
+    } else {
+      showPage(current, true);
+    }
+  }, { passive: true });
+  document.addEventListener('touchcancel', function () {
+    if (dragActive && dragHorizontal) showPage(current, true);
+    dragActive = false;
+  }, { passive: true });
+
   document.addEventListener('click', function (e) {
+    var navBtn = e.target && e.target.closest ? e.target.closest('.scroll-nav-btn') : null;
+    if (navBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      var delta = parseInt(navBtn.getAttribute('data-nav'), 10);
+      if (delta === -1) bridge('onChapterBoundary', -1);
+      else if (delta === 1) bridge('onChapterBoundary', 1);
+      return;
+    }
     var link = e.target && e.target.closest ? e.target.closest('a[href^="chapter://"]') : null;
     if (link) {
       e.preventDefault();
@@ -652,7 +817,11 @@
     linkPressTarget = null;
   }
   document.addEventListener('touchstart', function (e) {
-    var link = e.target && e.target.closest ? e.target.closest('a[href^="chapter://"]') : null;
+    var target = e.target;
+    if (target && target.closest && (target.closest('mark.note-mark') || target.closest('a[href]') || target.closest('.scroll-nav-btn'))) {
+      bridge('onInteractiveTouch');
+    }
+    var link = target && target.closest ? target.closest('a[href^="chapter://"]') : null;
     if (!link) return;
     clearLinkPress();
     linkPressTarget = link;
@@ -752,8 +921,7 @@
     setNotes: setNotes,
     relayout: relayout,
     selectAll: selectAll,
-    selectionInfo: selectionInfo,
-    readText: readText
+    selectionInfo: selectionInfo
   };
 
   bridge('onShellReady');

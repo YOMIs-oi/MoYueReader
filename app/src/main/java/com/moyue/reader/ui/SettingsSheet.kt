@@ -28,7 +28,8 @@ class SettingsSheet(
     private val onBookInfo: () -> Unit,
     private val onPreviewZones: () -> Unit,
     private val onRestore: () -> Unit,
-    private val onImportFont: () -> Unit = {}
+    private val onImportFont: () -> Unit = {},
+    private val onEngineToggled: () -> Unit = {}
 ) {
     private val binding = SheetSettingsBinding.inflate(LayoutInflater.from(activity))
     private val dialog = BottomSheetDialog(activity)
@@ -86,16 +87,26 @@ class SettingsSheet(
                     settings.backgroundColor = fresh.backgroundColor
                     settings.themeId = fresh.themeId
                     settings.justify = fresh.justify
+                    settings.textIndent = fresh.textIndent
+                    settings.paragraphSpacing = fresh.paragraphSpacing
+                    settings.readingMode = fresh.readingMode
+                    settings.scrollChapterNav = fresh.scrollChapterNav
+                    settings.edgeBrightnessGesture = fresh.edgeBrightnessGesture
+                    settings.pinchFontSizeGesture = fresh.pinchFontSizeGesture
+                    settings.nativeTxtEngine = fresh.nativeTxtEngine
                     settings.hideSystemBars = fresh.hideSystemBars
                     settings.brightness = fresh.brightness
                     settings.pageAnimation = fresh.pageAnimation
                     settings.keepScreenOn = fresh.keepScreenOn
-                    settings.ttsSpeed = fresh.ttsSpeed
                     settings.tapActions = fresh.tapActions
+                    settings.tapZoneEnabled = fresh.tapZoneEnabled
                     settings.swipePageTurn = fresh.swipePageTurn
                     settings.volumeKeyPageTurn = fresh.volumeKeyPageTurn
                     settings.showFooterInfo = fresh.showFooterInfo
                     settings.pdfNightInvert = fresh.pdfNightInvert
+                    settings.pdfAutoCrop = fresh.pdfAutoCrop
+                    settings.customFontPath = fresh.customFontPath
+                    settings.customFontName = fresh.customFontName
                     refreshAll()
                     onRestore()
                 }
@@ -152,6 +163,43 @@ class SettingsSheet(
             settings.marginV = 8 + (p / 10f).roundToInt()
             binding.marginVValue.text = "${settings.marginV} dp"
             changed()
+        }
+        attach(binding.paragraphSpacingSeek) { p ->
+            settings.paragraphSpacing = p / 100f
+            binding.paragraphSpacingValue.text = String.format("%.2fem", settings.paragraphSpacing)
+            changed()
+        }
+        binding.indentSwitch.setOnCheckedChangeListener { _, checked ->
+            settings.textIndent = checked
+            onCommit()
+        }
+        binding.scrollModeSwitch.setOnCheckedChangeListener { _, checked ->
+            val old = settings.readingMode
+            settings.readingMode = if (checked) "scroll" else "page"
+            binding.scrollChapterNavSwitch.isEnabled = checked
+            if (old != settings.readingMode && settings.nativeTxtEngine) {
+                onEngineToggled()
+            } else {
+                onCommit()
+            }
+        }
+        binding.scrollChapterNavSwitch.setOnCheckedChangeListener { _, checked ->
+            settings.scrollChapterNav = checked
+            onCommit()
+        }
+        binding.nativeTxtSwitch.setOnCheckedChangeListener { _, checked ->
+            if (settings.nativeTxtEngine != checked) {
+                settings.nativeTxtEngine = checked
+                onEngineToggled()
+            }
+        }
+        binding.edgeBrightnessSwitch.setOnCheckedChangeListener { _, checked ->
+            settings.edgeBrightnessGesture = checked
+            onCommit()
+        }
+        binding.pinchFontSizeSwitch.setOnCheckedChangeListener { _, checked ->
+            settings.pinchFontSizeGesture = checked
+            onCommit()
         }
     }
 
@@ -271,15 +319,24 @@ class SettingsSheet(
         binding.letterSpacingSeek.progress = (settings.letterSpacing * 100).roundToInt().coerceIn(0, 300)
         binding.imageSizeSeek.progress = (settings.imageScale - 30).coerceIn(0, 70)
         binding.marginHSeek.progress = ((settings.marginH - 8) * 10).coerceIn(0, 520)
-        binding.marginVSeek.progress = ((settings.marginV - 8) * 10).coerceIn(0, 720)
+        binding.marginVSeek.progress = ((settings.marginV - 8) * 10).coerceIn(0, 780)
         binding.fontSizeValue.text = String.format("%.0f", settings.fontSize)
         binding.lineHeightValue.text = String.format("%.2f", settings.lineHeight)
         binding.letterSpacingValue.text = String.format("%.2f", settings.letterSpacing)
         binding.imageSizeValue.text = "${settings.imageScale}%"
         binding.marginHValue.text = "${settings.marginH} dp"
         binding.marginVValue.text = "${settings.marginV} dp"
+        binding.paragraphSpacingSeek.progress = (settings.paragraphSpacing * 100).roundToInt().coerceIn(0, 180)
+        binding.paragraphSpacingValue.text = String.format("%.2fem", settings.paragraphSpacing)
         binding.justifySwitch.isChecked = settings.justify
+        binding.indentSwitch.isChecked = settings.textIndent
+        binding.scrollModeSwitch.isChecked = settings.readingMode == "scroll"
+        binding.scrollChapterNavSwitch.isChecked = settings.scrollChapterNav
+        binding.scrollChapterNavSwitch.isEnabled = settings.readingMode == "scroll"
+        binding.nativeTxtSwitch.isChecked = settings.nativeTxtEngine
         binding.swipeTurnSwitch.isChecked = settings.swipePageTurn
+        binding.edgeBrightnessSwitch.isChecked = settings.edgeBrightnessGesture
+        binding.pinchFontSizeSwitch.isChecked = settings.pinchFontSizeGesture
         binding.volumeKeySwitch.isChecked = settings.volumeKeyPageTurn
         binding.keepScreenSwitch2.isChecked = settings.keepScreenOn
         updateFontUi()

@@ -18,6 +18,12 @@
             android:layout_height="match_parent"
             android:visibility="invisible" />
 
+        <com.moyue.reader.reader.NativeTxtPageView
+            android:id="@+id/nativeTxtView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="gone" />
+
         <com.moyue.reader.reader.PdfPageView
             android:id="@+id/pdfView"
             android:layout_width="match_parent"
@@ -335,33 +341,22 @@
                     android:textColor="@color/ink"
                     android:textSize="10sp" />
             </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/menuTts"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:gravity="center"
-                android:orientation="vertical">
-
-                <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
-                    android:contentDescription="@string/menu_tts"
-                    android:src="@drawable/ic_tts"
-                    app:tint="@color/ink" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="3dp"
-                    android:text="@string/menu_tts"
-                    android:textColor="@color/ink"
-                    android:textSize="10sp" />
-            </LinearLayout>
         </LinearLayout>
     </LinearLayout>
+
+    <TextView
+        android:id="@+id/gestureHud"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="@drawable/bg_page_indicator"
+        android:paddingStart="18dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="18dp"
+        android:paddingBottom="10dp"
+        android:textColor="#F4EEE2"
+        android:textSize="14sp"
+        android:visibility="gone" />
 
     <ProgressBar
         android:id="@+id/loading"

@@ -57,7 +57,7 @@ class EpubParser(private val context: Context, private val book: Book) {
             }
 
             val cover = findCover(root, metadata)
-            val navToc = parseNavToc(root)
+            val navToc = parseNavToc()
             val ncxToc = if (navToc.isEmpty()) parseNcx(root) else emptyList()
 
             val chapters = mutableListOf<Chapter>()
@@ -72,7 +72,7 @@ class EpubParser(private val context: Context, private val book: Book) {
                 extractImages(body, item.href)
                 rewriteLinks(body, item.href, index)
                 val text = body.text()
-                if (text.isBlank() && body.select("img,svg").isEmpty()) continue
+                if (text.isBlank() && body.select("img,svg,image").isEmpty()) continue
                 val chapterTitle = findTitleForChapter(index, navToc.ifEmpty { ncxToc })
                     ?: body.selectFirst("h1,h2,h3")?.text()?.take(60)
                     ?: "第 ${index + 1} 章"
@@ -93,6 +93,18 @@ class EpubParser(private val context: Context, private val book: Book) {
             }
             if (chapters.isEmpty()) throw BookParseException("EPUB 中没有可显示的正文。")
 
+            // Remap chapter:// spine indices inside rendered HTML to final chapters indices
+            val remappedChapters = chapters.map { ch ->
+                val rewritten = Regex("chapter://(\\d+)").replace(ch.html) { m ->
+                    val rawSpine = m.groupValues[1].toIntOrNull() ?: return@replace m.value
+                    val mapped = spineToChapter[rawSpine] ?: return@replace m.value
+                    "chapter://$mapped"
+                }
+                if (rewritten === ch.html || rewritten == ch.html) ch else ch.copy(html = rewritten)
+            }
+            chapters.clear()
+            chapters.addAll(remappedChapters)
+
             var toc = navToc.ifEmpty { ncxToc }
                 .mapNotNull { item ->
                     val mapped = spineToChapter[item.chapterIndex] ?: return@mapNotNull null
@@ -111,7 +123,6 @@ class EpubParser(private val context: Context, private val book: Book) {
                 // Nav/NCX often starts at the first volume and omits cover,
                 // title page or preface. Add those leading chapters back so
                 // they remain reachable from the TOC.
-                val covered = toc.map { it.chapterIndex }.toSet()
                 val merged = mutableListOf<TocItem>()
                 var added = false
                 for (i in chapters.indices) {
@@ -167,7 +178,7 @@ class EpubParser(private val context: Context, private val book: Book) {
     private fun parseManifest(root: Document) {
         for (el in root.getElementsByTag("item")) {
             val id = el.attr("id")
-            val href = el.attr("href")
+            val href = decode(el.attr("href"))
             if (id.isBlank() || href.isBlank()) continue
             val item = Item(id, normalize(resolve(opfPath, href)), el.attr("media-type"), el.attr("properties"))
             items[id] = item
@@ -194,7 +205,7 @@ class EpubParser(private val context: Context, private val book: Book) {
             ?: ""
     }
 
-    private fun findCover(root: Document, metadata: Element): File? {
+    private fun findCover(@Suppress("UNUSED_PARAMETER") root: Document, metadata: Element): File? {
         val coverId = metadata.select("meta[name=cover]").firstOrNull()?.attr("content")
         var item = coverId?.let { items[it] }
         if (item == null) {
@@ -210,7 +221,7 @@ class EpubParser(private val context: Context, private val book: Book) {
         return CoverUtil.saveCover(context, bytes, book.id)
     }
 
-    private fun parseNavToc(root: Document): List<TocItem> {
+    private fun parseNavToc(): List<TocItem> {
         val navItem = items.values.firstOrNull {
             it.properties.split(Regex("\\s+")).contains("nav")
         } ?: return emptyList()
@@ -271,10 +282,13 @@ class EpubParser(private val context: Context, private val book: Book) {
     private fun toTocItem(title: String, href: String, level: Int, base: String): TocItem? {
         if (title.isBlank() || href.isBlank()) return null
         if (href.startsWith("http://") || href.startsWith("https://") || href.startsWith("mailto:")) return null
-        val frag = href.substringAfter('#', "")
-        val path = normalize(resolve(base, href.substringBefore('#')))
+        val frag = decode(href.substringAfter('#', ""))
+        val path = normalize(resolve(base, decode(href.substringBefore('#'))))
+        val targetName = path.substringAfterLast('/')
         val index = hrefToChapter[path]
-            ?: hrefToChapter.entries.firstOrNull { it.key.endsWith(path.substringAfterLast('/')) }?.value
+            ?: hrefToChapter.entries.firstOrNull {
+                it.key == targetName || it.key.endsWith("/$targetName")
+            }?.value
             ?: return null
         return TocItem(title.trim(), index, frag, level = level)
     }
@@ -289,16 +303,49 @@ class EpubParser(private val context: Context, private val book: Book) {
     }
 
     private fun sanitize(body: Element) {
-        body.select("script,style,link,meta,iframe,object,embed,video,audio,form,input,button,nav,header,footer").remove()
+        // Keep header/footer/nav so EPUB3 chapter titles, footnotes and HTML TOC pages survive.
+        body.select("script,style,link,meta,iframe,object,embed,video,audio,form,input,button").remove()
         for (el in body.allElements) {
+            val tag = el.tagName().lowercase()
+            val preserveSize = tag == "image" || tag == "svg"
             val keys = el.attributes().asList().map { it.key }
+            var safeStyle = ""
             for (key in keys) {
-                if (key.startsWith("on") || key == "style" || key == "class" && el.tagName() !in setOf("p", "div")) {
-                    el.removeAttr(key)
+                when {
+                    key.startsWith("on") -> el.removeAttr(key)
+                    key == "style" -> {
+                        safeStyle = filterSafeInlineStyle(el.attr("style"))
+                        if (safeStyle.isEmpty()) el.removeAttr(key)
+                    }
+                    key == "class" && tag !in setOf("p", "div") -> el.removeAttr(key)
+                    !preserveSize && (key == "width" || key == "height") -> el.removeAttr(key)
                 }
-                if (key == "width" || key == "height") el.removeAttr(key)
             }
+            if (safeStyle.isNotEmpty()) el.attr("style", safeStyle)
         }
+    }
+
+    /**
+     * 仅保留安全的轻量排版样式（对齐、粗斜体、缩进、上下标间距），避免出版书失去诗歌/题记/居中排式。
+     */
+    private fun filterSafeInlineStyle(raw: String): String {
+        val allowed = mutableListOf<String>()
+        for (decl in raw.split(';')) {
+            val prop = decl.substringBefore(':').trim().lowercase()
+            val value = decl.substringAfter(':', "").trim()
+            if (prop.isEmpty() || value.isEmpty() || value.contains("url(", true) || value.contains("expression", true)) continue
+            val ok = when (prop) {
+                "text-align" -> value.lowercase() in setOf("left", "center", "right", "justify")
+                "font-weight" -> value.lowercase() in setOf("bold", "bolder", "normal", "lighter", "400", "500", "600", "700")
+                "font-style" -> value.lowercase() in setOf("italic", "oblique", "normal")
+                "text-decoration" -> value.lowercase() in setOf("underline", "line-through", "none")
+                "text-indent" -> value.matches(Regex("^-?\\d+(\\.\\d+)?(em|px|rem|%|pt)$"))
+                "vertical-align" -> value.lowercase() in setOf("super", "sub", "middle", "top", "bottom")
+                else -> false
+            }
+            if (ok) allowed.add("$prop: $value")
+        }
+        return allowed.joinToString("; ")
     }
 
     private fun extractImages(body: Element, itemHref: String) {
@@ -338,13 +385,17 @@ class EpubParser(private val context: Context, private val book: Book) {
                 a.removeAttr("href")
                 continue
             }
-            val frag = raw.substringAfter('#', "")
+            val frag = decode(raw.substringAfter('#', ""))
             if (raw.startsWith("#")) {
                 a.attr("href", "chapter://$chapterIndex#$frag")
                 continue
             }
-            val path = normalize(resolve(itemHref, raw.substringBefore('#')))
+            val path = normalize(resolve(itemHref, decode(raw.substringBefore('#'))))
+            val targetName = path.substringAfterLast('/')
             val target = hrefToChapter[path]
+                ?: hrefToChapter.entries.firstOrNull {
+                    it.key == targetName || it.key.endsWith("/$targetName")
+                }?.value
             if (target != null) {
                 a.attr("href", "chapter://$target#$frag")
             } else {

@@ -4,6 +4,8 @@
   --fs: 19px;
   --lh: 1.75;
   --ls: 0.2px;
+  --ps: 0.72em;
+  --indent: 2em;
   --fg: #332d25;
   --bg: #f4ead6;
   --accent: #8a6a45;
@@ -138,9 +140,63 @@ h2 { font-size: 1.26em; }
 h3 { font-size: 1.12em; }
 h4, h5, h6 { font-size: 1em; }
 
+body.scroll-mode, html.scroll-mode {
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  -webkit-overflow-scrolling: touch;
+}
+
+body.scroll-mode .edge-mask {
+  display: none !important;
+}
+
+body.scroll-mode #book {
+  column-width: auto !important;
+  -webkit-column-width: auto !important;
+  height: auto !important;
+  transform: none !important;
+  transition: none !important;
+  padding-bottom: 32px;
+}
+
+.scroll-chapter-nav {
+  display: none;
+  margin: 28px 0 18px;
+  padding: 14px 0 8px;
+  border-top: 1px solid color-mix(in srgb, var(--fg) 16%, transparent);
+  gap: 12px;
+  justify-content: space-between;
+}
+
+body.scroll-mode.show-scroll-nav .scroll-chapter-nav {
+  display: flex;
+}
+
+.scroll-nav-btn {
+  flex: 1;
+  text-align: center;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--fg) 22%, transparent);
+  color: var(--fg);
+  font-size: 0.78em;
+  text-indent: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.scroll-nav-btn.primary {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+body.no-indent p {
+  text-indent: 0 !important;
+}
+
 p {
-  margin: 0 0 0.72em 0;
-  text-indent: 2em;
+  margin: 0 0 var(--ps) 0;
+  text-indent: var(--indent);
   orphans: 2;
   widows: 2;
 }
@@ -243,10 +299,26 @@ sup, sub {
 }
 
 mark.note-mark {
-  background: rgba(204, 163, 76, 0.30);
-  border-bottom: 1px dashed rgba(150, 110, 40, 0.75);
+  background: rgba(235, 194, 72, 0.34);
+  border-bottom: 1.5px solid rgba(186, 140, 32, 0.72);
   color: inherit;
   padding: 0;
+  border-radius: 2px;
+}
+
+mark.note-mark.note-green {
+  background: rgba(92, 184, 118, 0.28);
+  border-bottom-color: rgba(56, 142, 82, 0.72);
+}
+
+mark.note-mark.note-blue {
+  background: rgba(88, 152, 224, 0.26);
+  border-bottom-color: rgba(52, 112, 182, 0.72);
+}
+
+mark.note-mark.note-pink {
+  background: rgba(226, 114, 128, 0.26);
+  border-bottom-color: rgba(186, 72, 88, 0.72);
 }
 
 mark.note-mark.note-end::after {
@@ -259,7 +331,7 @@ mark.note-mark.note-end::after {
 }
 
 body.no-justify p {
-  text-indent: 2em;
+  text-indent: var(--indent);
 }
 
 @media (min-width: 600px) {

@@ -21,13 +21,7 @@ object BookInfoDialog {
         info.infoFormat.text = book.format.label
         info.infoInitial.text = book.title.take(1)
         info.infoInitial.setBackgroundColor(CoverUtil.placeholderColor(book.id))
-        val cover = book.coverPath?.let { java.io.File(it) }?.takeIf { it.exists() }
-        if (cover != null) {
-            info.infoInitial.visibility = android.view.View.GONE
-            CoverLoader.load(cover.absolutePath, info.infoCover)
-        } else {
-            info.infoInitial.visibility = android.view.View.VISIBLE
-        }
+        CoverLoader.load(book.coverPath, info.infoCover, info.infoInitial)
 
         val rows = listOf(
             activity.getString(R.string.info_size) to Fmt.bytes(book.sizeBytes),

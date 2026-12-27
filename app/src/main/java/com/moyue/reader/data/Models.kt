@@ -47,7 +47,8 @@ data class Book(
     var lastOpenedAt: Long = 0L,
     var importedFileName: String = "",
     var readingPercent: Int = 0,
-    var lastPage: Int = 1
+    var lastPage: Int = 1,
+    var contentHash: String = ""
 ) {
     val file: File get() = File(filePath)
 }
@@ -83,7 +84,8 @@ data class Note(
     var content: String,
     var page: Int = 0,
     var chapterTitle: String = "",
-    var createdAt: Long = System.currentTimeMillis()
+    var createdAt: Long = System.currentTimeMillis(),
+    var color: String = "yellow"
 )
 
 data class Bookmark(
@@ -110,7 +112,6 @@ enum class TapAction(val label: String) {
     TOC("目录"),
     APPEARANCE("界面"),
     SETTINGS("设置"),
-    TTS("朗读"),
     TOGGLE_BARS("显隐菜单");
 
     companion object {
@@ -130,17 +131,24 @@ data class ReaderSettings(
     var backgroundColor: String = "#F4EAD6",
     var themeId: String = "paper",
     var justify: Boolean = true,
+    var textIndent: Boolean = true,
+    var paragraphSpacing: Float = 0.72f,
+    var readingMode: String = "page",
+    var scrollChapterNav: Boolean = true,
+    var edgeBrightnessGesture: Boolean = true,
+    var pinchFontSizeGesture: Boolean = true,
+    var nativeTxtEngine: Boolean = false,
     var hideSystemBars: Boolean = false,
     var brightness: Float = -1f,
     var pageAnimation: Boolean = true,
     var keepScreenOn: Boolean = true,
-    var ttsSpeed: Float = 1.0f,
     var tapActions: MutableList<String> = defaultTaps(),
     var tapZoneEnabled: Boolean = true,
     var swipePageTurn: Boolean = true,
     var volumeKeyPageTurn: Boolean = false,
     var showFooterInfo: Boolean = true,
     var pdfNightInvert: Boolean = false,
+    var pdfAutoCrop: Boolean = false,
     var customFontPath: String = "",
     var customFontName: String = "",
     var shelfSort: String = "recent",
@@ -187,7 +195,6 @@ object TapActionIcons {
         TapAction.TOC -> "☰"
         TapAction.APPEARANCE -> "◐"
         TapAction.SETTINGS -> "⚙"
-        TapAction.TTS -> "♪"
         TapAction.TOGGLE_BARS -> "▣"
     }
 }
@@ -240,11 +247,4 @@ data class PageInfo(
     val chapterTitle: String = "",
     val offset: Int = 0,
     val percent: Double = 0.0
-)
-
-data class ReadTextInfo(
-    val chapterIndex: Int = 0,
-    val offset: Int = 0,
-    val title: String = "",
-    val text: String = ""
 )

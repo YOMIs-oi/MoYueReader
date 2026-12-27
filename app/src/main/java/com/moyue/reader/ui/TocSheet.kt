@@ -66,6 +66,12 @@ class TocSheet(
         refresh()
     }
 
+    private var activeTocPos = -1
+
+    fun dismiss() {
+        dialog.dismiss()
+    }
+
     fun show() {
         dialog.show()
         runCatching {
@@ -98,7 +104,7 @@ class TocSheet(
                 binding.tocEmpty.text = activity.getString(R.string.no_toc)
             }
             1 -> {
-                for (note in state.notes.sortedBy { it.chapterIndex * 100000 + it.startOffset }) {
+                for (note in state.notes.sortedWith(compareBy({ it.chapterIndex }, { it.startOffset }))) {
                     rows.add(
                         Row(
                             title = note.chapterTitle.ifBlank {
@@ -133,21 +139,18 @@ class TocSheet(
                 binding.tocEmpty.text = activity.getString(R.string.no_bookmarks)
             }
         }
+        val isPaged = book.format == BookFormat.PDF || book.format == BookFormat.COMIC
+        activeTocPos = if (tab == 0 && rows.isNotEmpty()) {
+            if (isPaged) rows.indexOfLast { (it.toc?.page ?: -1) in 0..currentChapter }
+            else rows.indexOfFirst { it.chapterIndex == currentChapter }
+        } else -1
         adapter.submit(rows)
         binding.tocEmpty.visibility = if (rows.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
         binding.tocList.visibility = if (rows.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
-        if (tab == 0 && rows.isNotEmpty()) {
-            val isPaged = book.format == BookFormat.PDF || book.format == BookFormat.COMIC
-            val targetPos = if (isPaged) {
-                rows.indexOfLast { (it.toc?.page ?: -1) in 0..currentChapter }
-            } else {
-                rows.indexOfFirst { it.chapterIndex == currentChapter }
-            }
-            if (targetPos > 0) {
-                binding.tocList.post {
-                    val lm = binding.tocList.layoutManager as? LinearLayoutManager
-                    lm?.scrollToPositionWithOffset(targetPos, dp(110))
-                }
+        if (activeTocPos > 0) {
+            binding.tocList.post {
+                val lm = binding.tocList.layoutManager as? LinearLayoutManager
+                lm?.scrollToPositionWithOffset(activeTocPos, dp(110))
             }
         }
     }
@@ -181,15 +184,15 @@ class TocSheet(
         override fun getItemCount(): Int = items.size
 
         override fun onBindViewHolder(holder: Holder, position: Int) {
-            holder.bind(items[position])
+            holder.bind(items[position], position == activeTocPos)
         }
 
         inner class Holder(val binding: ItemTocBinding) : RecyclerView.ViewHolder(binding.root) {
-            fun bind(row: Row) {
+            fun bind(row: Row, isCurrent: Boolean) {
                 binding.rowTitle.text = row.title
                 binding.rowTitle.setPadding(dp(4 + row.indent * 14), 0, 0, 0)
                 binding.rowTitle.setTextColor(
-                    if (row.chapterIndex == currentChapter && row.kind == Kind.TOC)
+                    if (isCurrent && row.kind == Kind.TOC)
                         ContextCompat.getColor(activity, R.color.accent_dark)
                     else ContextCompat.getColor(activity, R.color.ink)
                 )

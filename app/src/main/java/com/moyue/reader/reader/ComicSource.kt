@@ -26,37 +26,79 @@ class ComicSource(file: File) : Closeable {
             directoryFiles.addAll(
                 file.listFiles()
                     .orEmpty()
-                    .filter { it.isFile && isImage(it.name) }
+                    .filter { it.isFile && isImage(it.name) && !isHiddenMetadata(it.name) }
                     .sortedWith(compareBy { naturalKey(it.name) })
             )
             if (directoryFiles.isEmpty()) throw BookParseException("漫画文件夹里没有图片")
         } else {
-            val ext = file.extension.lowercase()
-            if (ext == "cbr" || ext == "rar") {
+            val isRarMagic = isRarFile(file)
+            val isZipMagic = isZipFile(file)
+            val useRar = when {
+                isRarMagic -> true
+                isZipMagic -> false
+                else -> file.extension.lowercase() in setOf("cbr", "rar")
+            }
+            if (useRar) {
                 val archive = runCatching { Archive(file) }.getOrElse {
                     throw BookParseException("CBR/RAR 漫画无法解析", it)
                 }
                 rar = archive
-                rarHeaders = archive.fileHeaders
-                    .filter { !it.isDirectory && isImage(it.fileName) }
-                    .sortedWith(compareBy { naturalKey(it.fileName) })
-                entries.addAll(rarHeaders.map { it.fileName })
+                try {
+                    rarHeaders = archive.fileHeaders
+                        .filter { !it.isDirectory && isImage(it.fileName) && !isHiddenMetadata(it.fileName) }
+                        .sortedWith(compareBy { naturalKey(it.fileName) })
+                    entries.addAll(rarHeaders.map { it.fileName })
+                } catch (e: Exception) {
+                    close()
+                    throw BookParseException("CBR/RAR 漫画无法解析", e)
+                }
             } else {
                 val z = runCatching { ZipFile(file) }.getOrElse {
                     throw BookParseException("CBZ/ZIP 漫画无法解析", it)
                 }
                 zip = z
-                entries.addAll(
-                    z.entries().asSequence()
-                        .filter { !it.isDirectory && isImage(it.name) && !it.name.startsWith("__MACOSX") }
-                        .map { it.name }
-                        .sortedWith(compareBy { naturalKey(it) })
-                        .toList()
-                )
+                try {
+                    entries.addAll(
+                        z.entries().asSequence()
+                            .filter { !it.isDirectory && isImage(it.name) && !isHiddenMetadata(it.name) }
+                            .map { it.name }
+                            .sortedWith(compareBy { naturalKey(it) })
+                            .toList()
+                    )
+                } catch (e: Exception) {
+                    close()
+                    throw BookParseException("CBZ/ZIP 漫画无法解析", e)
+                }
             }
-            if (entries.isEmpty()) throw BookParseException("漫画压缩包里没有图片")
+            if (entries.isEmpty()) {
+                close()
+                throw BookParseException("漫画压缩包里没有图片")
+            }
         }
     }
+
+    private fun isHiddenMetadata(path: String): Boolean {
+        val norm = path.replace('\\', '/')
+        if (norm.contains("__MACOSX/")) return true
+        val name = norm.substringAfterLast('/')
+        return name.startsWith("._") || name.startsWith(".")
+    }
+
+    private fun isRarFile(file: File): Boolean = runCatching {
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(4)
+            input.read(buf) == 4 &&
+                buf[0] == 'R'.code.toByte() && buf[1] == 'a'.code.toByte() &&
+                buf[2] == 'r'.code.toByte() && buf[3] == '!'.code.toByte()
+        }
+    }.getOrDefault(false)
+
+    private fun isZipFile(file: File): Boolean = runCatching {
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(2)
+            input.read(buf) == 2 && buf[0] == 'P'.code.toByte() && buf[1] == 'K'.code.toByte()
+        }
+    }.getOrDefault(false)
 
     fun open(index: Int): InputStream? {
         if (file.isDirectory) {

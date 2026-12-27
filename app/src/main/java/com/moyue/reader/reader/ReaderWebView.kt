@@ -70,7 +70,6 @@ class ReaderWebView @JvmOverloads constructor(
             menu.add(Menu.NONE, MENU_SELECT_ALL, 1, "全选")
             menu.add(Menu.NONE, MENU_NOTE, 2, "笔记")
             menu.add(Menu.NONE, MENU_EXPLAIN, 3, "问DeepSeek")
-            menu.add(Menu.NONE, MENU_READ, 4, "朗读")
             return true
         }
 
@@ -82,12 +81,11 @@ class ReaderWebView @JvmOverloads constructor(
                     evaluateJavascript("Reader.selectAll()", null)
                     return true
                 }
-                MENU_COPY, MENU_NOTE, MENU_EXPLAIN, MENU_READ -> {
+                MENU_COPY, MENU_NOTE, MENU_EXPLAIN -> {
                     val action = when (item.itemId) {
                         MENU_COPY -> "copy"
                         MENU_NOTE -> "note"
-                        MENU_EXPLAIN -> "explain"
-                        else -> "read"
+                        else -> "explain"
                     }
                     captureSelection { info ->
                         mode.finish()
@@ -120,6 +118,5 @@ class ReaderWebView @JvmOverloads constructor(
         private const val MENU_SELECT_ALL = 0x4D02
         private const val MENU_NOTE = 0x4D03
         private const val MENU_EXPLAIN = 0x4D04
-        private const val MENU_READ = 0x4D05
     }
 }

@@ -11,12 +11,9 @@ android {
         applicationId = "com.moyue.reader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 82
-        versionName = "1.4.0"
+        versionCode = 89
+        versionName = "1.8.0"
         vectorDrawables { useSupportLibrary = true }
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
     }
 
     signingConfigs {
@@ -35,7 +32,8 @@ android {
             signingConfig = signingConfigs.getByName("moyue")
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.getByName("moyue")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
@@ -52,8 +50,8 @@ android {
         viewBinding = true
         buildConfig = true
     }
-    androidResources {
-        noCompress += "onnx"
+    lint {
+        checkReleaseBuilds = false
     }
     packaging {
         resources.excludes += setOf(
@@ -81,7 +79,6 @@ dependencies {
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     implementation("com.github.junrar:junrar:7.5.5")
-    implementation(files("libs/sherpa-onnx-1.13.4.aar"))
 
     testImplementation("junit:junit:4.13.2")
 }

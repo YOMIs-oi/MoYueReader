@@ -38,6 +38,7 @@ object ReaderWebViewPool {
         fun onImageTap(url: String)
         fun onChapterLink(url: String)
         fun onError(message: String)
+        fun onInteractiveTouch() {}
     }
 
     private var appContext: Context? = null
@@ -206,9 +207,9 @@ object ReaderWebViewPool {
     }
 
     private fun readFromEpubZip(relative: String): ByteArray? {
-        val file = activeEpubFile ?: return null
-        if (!file.isFile) return null
         synchronized(zipLock) {
+            val file = activeEpubFile ?: return null
+            if (!file.isFile) return null
             val zip = openedZip ?: run {
                 val z = runCatching { ZipFile(file) }.getOrNull() ?: return null
                 val byPath = HashMap<String, ZipEntry>()
@@ -331,6 +332,11 @@ object ReaderWebViewPool {
         @JavascriptInterface
         fun onError(message: String) {
             activeBridge?.onError(message)
+        }
+
+        @JavascriptInterface
+        fun onInteractiveTouch() {
+            activeBridge?.onInteractiveTouch()
         }
     }
 }

@@ -6,6 +6,7 @@ import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.moyue.reader.ai.DeepSeekClient
@@ -23,8 +24,15 @@ class SettingsActivity : AppCompatActivity() {
         setContentView(binding.root)
         window.statusBarColor = ContextCompat.getColor(this, R.color.paper)
         window.navigationBarColor = ContextCompat.getColor(this, R.color.paper)
+        val night = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        WindowInsetsControllerCompat(window, binding.root).apply {
+            isAppearanceLightStatusBars = !night
+            isAppearanceLightNavigationBars = !night
+        }
 
         binding.toolbar.setNavigationOnClickListener { finish() }
+        binding.aboutVersion.text = "当前版本：v${BuildConfig.VERSION_NAME}"
         val models = arrayOf("deepseek-chat", "deepseek-reasoner")
         binding.modelSpinner.adapter = ArrayAdapter(
             this,
@@ -56,16 +64,26 @@ class SettingsActivity : AppCompatActivity() {
                     old.backgroundColor = fresh.backgroundColor
                     old.themeId = fresh.themeId
                     old.justify = fresh.justify
+                    old.textIndent = fresh.textIndent
+                    old.paragraphSpacing = fresh.paragraphSpacing
+                    old.readingMode = fresh.readingMode
+                    old.scrollChapterNav = fresh.scrollChapterNav
+                    old.edgeBrightnessGesture = fresh.edgeBrightnessGesture
+                    old.pinchFontSizeGesture = fresh.pinchFontSizeGesture
+                    old.nativeTxtEngine = fresh.nativeTxtEngine
                     old.hideSystemBars = fresh.hideSystemBars
                     old.brightness = fresh.brightness
                     old.pageAnimation = fresh.pageAnimation
                     old.keepScreenOn = fresh.keepScreenOn
-                    old.ttsSpeed = fresh.ttsSpeed
                     old.tapActions = fresh.tapActions
+                    old.tapZoneEnabled = fresh.tapZoneEnabled
                     old.swipePageTurn = fresh.swipePageTurn
                     old.volumeKeyPageTurn = fresh.volumeKeyPageTurn
                     old.showFooterInfo = fresh.showFooterInfo
                     old.pdfNightInvert = fresh.pdfNightInvert
+                    old.pdfAutoCrop = fresh.pdfAutoCrop
+                    old.customFontPath = fresh.customFontPath
+                    old.customFontName = fresh.customFontName
                     Store.saveSettings()
                     Toast.makeText(this, R.string.restored, Toast.LENGTH_SHORT).show()
                 }

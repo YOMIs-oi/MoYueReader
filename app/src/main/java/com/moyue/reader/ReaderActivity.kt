@@ -11,9 +11,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -39,6 +41,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
@@ -54,7 +58,6 @@ import com.moyue.reader.data.Chapter
 import com.moyue.reader.data.Note
 import com.moyue.reader.data.ParsedBook
 import com.moyue.reader.data.Progress
-import com.moyue.reader.data.ReadTextInfo
 import com.moyue.reader.data.ReaderSettings
 import com.moyue.reader.data.Store
 import com.moyue.reader.data.TapAction
@@ -65,18 +68,14 @@ import com.moyue.reader.format.BookLoader
 import com.moyue.reader.reader.ChapterPageTracker
 import com.moyue.reader.reader.ImageZoomDialog
 import com.moyue.reader.reader.ImageZoomView
-import com.moyue.reader.reader.PdfTextRepository
 import com.moyue.reader.reader.ReaderAssets
 import com.moyue.reader.reader.ReaderWebView
 import com.moyue.reader.reader.ReaderWebViewPool
-import com.moyue.reader.tts.ReaderTts
-import com.moyue.reader.tts.TtsService
 import com.moyue.reader.ui.AppearanceSheet
 import com.moyue.reader.ui.BookInfoDialog
 import com.moyue.reader.ui.SearchSheet
 import com.moyue.reader.ui.SettingsSheet
 import com.moyue.reader.ui.TocSheet
-import com.moyue.reader.ui.TtsSheet
 import com.moyue.reader.util.Fmt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -107,6 +106,7 @@ class ReaderActivity : AppCompatActivity() {
     private var isPdf = false
     private var isComic = false
     private var isPaged = false
+    private var isNativeTxt = false
     private var ready = false
     private var shellReady = false
     private var pendingChapterRender: (() -> Unit)? = null
@@ -129,21 +129,25 @@ class ReaderActivity : AppCompatActivity() {
     private var seekDragging = false
     private var batteryLevel = -1
     private var footerReceiverRegistered = false
+    private var lastSystemBarTop = 0
+    private var lastSystemBarBottom = 0
+    private var lastCutoutTop = 0
+    private var lastCutoutBottom = 0
+    private var lastCutoutLeft = 0
+    private var lastCutoutRight = 0
+    private var lastInteractiveTouchAt = 0L
+    private var lastWebLayoutSignature = ""
+    private var sessionStartedAtMs = 0L
+    private var notesCoordinator: com.moyue.reader.reader.ReaderNotesCoordinator? = null
+    private var gestureController: com.moyue.reader.reader.ReaderGestureController? = null
+    private var hudHideRunnable: Runnable? = null
 
     private var assistant: FloatingAssistantView? = null
     private var tocSheet: TocSheet? = null
     private var appearanceSheet: AppearanceSheet? = null
     private var settingsSheet: SettingsSheet? = null
-    private var ttsSheet: TtsSheet? = null
     private var searchSheet: SearchSheet? = null
-    private var tts: ReaderTts? = null
-    private var ttsPlaying = false
-    private var ttsSelectionOnly = false
-    private var ttsReady = false
-    private var ttsTimerMode = TtsSheet.TIMER_OFF
-    private var ttsTimerRunnable: Runnable? = null
 
-    private var pdfTextRepository: PdfTextRepository? = null
     private var errorShown = false
     private var jumpOverlayTarget = -1
     private var pagePreviewBitmap: Bitmap? = null
@@ -202,28 +206,49 @@ class ReaderActivity : AppCompatActivity() {
         state = Store.state(book.id)
         val initialBg = runCatching { Color.parseColor(settings.backgroundColor) }
             .getOrDefault(ContextCompat.getColor(this, R.color.paper))
+
+        // 彻底根治隐藏状态栏/导航栏时刘海屏/挖孔屏顶部出现黑边：
+        // 允许窗口延伸至刘海/挖孔短边区域，并采用 Edge-to-Edge 全屏绘制背景色。
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        window.setBackgroundDrawable(ColorDrawable(initialBg))
+
         binding = ActivityReaderBinding.inflate(layoutInflater)
         binding.readerRoot.setBackgroundColor(initialBg)
         setContentView(binding.root)
-        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-        window.statusBarColor = initialBg
-        window.navigationBarColor = initialBg
+        setupEdgeToEdgeInsets()
 
         isPdf = book.format == BookFormat.PDF
         isComic = book.format == BookFormat.COMIC
         isPaged = isPdf || isComic
+        isNativeTxt = book.format == BookFormat.TXT && settings.nativeTxtEngine && settings.readingMode != "scroll"
         binding.pdfView.visibility = if (isPdf) View.VISIBLE else View.GONE
         binding.comicView.visibility = if (isComic) View.VISIBLE else View.GONE
-        binding.webContainer.visibility = if (isPaged) View.GONE else View.INVISIBLE
+        binding.nativeTxtView.visibility = if (isNativeTxt) View.VISIBLE else View.GONE
+        binding.webContainer.visibility = if (isPaged || isNativeTxt) View.GONE else View.INVISIBLE
         binding.loading.visibility = View.GONE
         binding.pagePreview.setBackgroundColor(initialBg)
         setupLoadingPanel(initialBg)
-        loadCachedPagePreviewAsync()
+        if (!isNativeTxt) loadCachedPagePreviewAsync()
         binding.errorBack.setOnClickListener { finish() }
 
         setupControls()
+        setupNativeTxtCallbacks()
         setupTapZones(binding.pdfView)
         setupTapZones(binding.comicView)
+        setupTapZones(binding.nativeTxtView)
         setupBack()
 
         if (isPaged) {
@@ -247,13 +272,162 @@ class ReaderActivity : AppCompatActivity() {
         applyWindowTheme()
         applyBrightness()
         applyKeepScreen()
-        applySystemBars()
+        applySystemBars(relayout = false)
 
         // 复用预热好的 WebView 池，不再冷启动 Chromium；同时异步加载轻量元数据与当前章。
         binding.readerRoot.post {
             if (!isFinishing && !isDestroyed) {
-                if (!isPaged) attachPooledWebView()
+                if (!isPaged && !isNativeTxt) attachPooledWebView()
                 loadBook()
+            }
+        }
+    }
+
+    private fun setupNativeTxtCallbacks() {
+        if (!isNativeTxt) return
+        binding.nativeTxtView.onChapterReady = { chIdx, page1, pagesCnt, off ->
+            applyJsChapterState(
+                JsChapterInfo(
+                    chapterIndex = chIdx,
+                    chapterPage = page1,
+                    chapterPages = pagesCnt,
+                    chapterTitle = displayChapterName(chIdx, currentChapterData?.title.orEmpty()),
+                    offset = off
+                ),
+                isChapterReady = true
+            )
+        }
+        binding.nativeTxtView.onPageChanged = { chIdx, page1, pagesCnt, off ->
+            applyJsChapterState(
+                JsChapterInfo(
+                    chapterIndex = chIdx,
+                    chapterPage = page1,
+                    chapterPages = pagesCnt,
+                    chapterTitle = displayChapterName(chIdx, currentChapterData?.title.orEmpty()),
+                    offset = off
+                ),
+                isChapterReady = false
+            )
+        }
+        binding.nativeTxtView.onChapterBoundary = { delta ->
+            val count = bookMeta?.chapters?.size ?: 0
+            val next = chapterIndex + delta
+            if (next in 0 until count) {
+                openChapter(next, targetPage = if (delta > 0) 0 else -1)
+            }
+        }
+        binding.nativeTxtView.onNoteTap = { id ->
+            state.notes.firstOrNull { it.id == id }?.let { showNoteDetail(it) }
+        }
+        binding.nativeTxtView.onTextLongPress = { info ->
+            lastInteractiveTouchAt = SystemClock.uptimeMillis()
+            showNativeSelectionDialog(info)
+        }
+    }
+
+    private fun showNativeSelectionDialog(info: ReaderWebView.SelectionInfo) {
+        val actions = arrayOf("复制选中文字", "记笔记（多色高亮）", "问 DeepSeek", "全选本页")
+        val d = MaterialAlertDialogBuilder(this)
+            .setTitle(info.text.take(28) + if (info.text.length > 28) "…" else "")
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> onSelectionAction("copy", info)
+                    1 -> onSelectionAction("note", info)
+                    2 -> onSelectionAction("explain", info)
+                    3 -> binding.nativeTxtView.currentPageSelectionInfo()?.let { pageInfo ->
+                        showNativeSelectionDialog(pageInfo)
+                    }
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        d.setOnDismissListener {
+            binding.nativeTxtView.clearSelection()
+        }
+        d.show()
+    }
+
+    private fun setupEdgeToEdgeInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(binding.readerRoot) { _, windowInsets ->
+            val sysBars = windowInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())
+            val cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            lastSystemBarTop = sysBars.top
+            lastSystemBarBottom = sysBars.bottom
+            lastCutoutTop = cutout.top
+            lastCutoutBottom = cutout.bottom
+            lastCutoutLeft = cutout.left
+            lastCutoutRight = cutout.right
+            applyEdgeInsets()
+            windowInsets
+        }
+        ViewCompat.requestApplyInsets(binding.readerRoot)
+    }
+
+    private fun applyEdgeInsets() {
+        if (!::binding.isInitialized) return
+        val topSafe = if (settings.hideSystemBars) lastCutoutTop else maxOf(lastSystemBarTop, lastCutoutTop)
+        val bottomSafe = if (settings.hideSystemBars) lastCutoutBottom else maxOf(lastSystemBarBottom, lastCutoutBottom)
+        val leftSafe = lastCutoutLeft
+        val rightSafe = lastCutoutRight
+
+        val contentBottom = bottomSafe + dp(24)
+        if (binding.contentContainer.paddingLeft != leftSafe ||
+            binding.contentContainer.paddingTop != topSafe ||
+            binding.contentContainer.paddingRight != rightSafe ||
+            binding.contentContainer.paddingBottom != contentBottom
+        ) {
+            binding.contentContainer.setPadding(leftSafe, topSafe, rightSafe, contentBottom)
+        }
+
+        (binding.topBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.topMargin != topSafe) {
+                lp.topMargin = topSafe
+                binding.topBar.layoutParams = lp
+            }
+        }
+        val topBarStart = dp(6) + leftSafe
+        val topBarEnd = dp(6) + rightSafe
+        if (binding.topBar.paddingLeft != topBarStart || binding.topBar.paddingRight != topBarEnd) {
+            binding.topBar.setPadding(topBarStart, 0, topBarEnd, 0)
+        }
+
+        val topScrimH = dp(116) + topSafe
+        if (binding.topScrim.layoutParams.height != topScrimH) {
+            binding.topScrim.layoutParams = binding.topScrim.layoutParams.apply { height = topScrimH }
+        }
+
+        val bottomBarStart = dp(10) + leftSafe
+        val bottomBarEnd = dp(10) + rightSafe
+        val bottomBarBottom = bottomSafe + dp(4)
+        if (binding.bottomBar.paddingLeft != bottomBarStart ||
+            binding.bottomBar.paddingRight != bottomBarEnd ||
+            binding.bottomBar.paddingBottom != bottomBarBottom
+        ) {
+            binding.bottomBar.setPadding(bottomBarStart, dp(4), bottomBarEnd, bottomBarBottom)
+        }
+
+        val bottomScrimH = dp(196) + bottomSafe
+        if (binding.bottomScrim.layoutParams.height != bottomScrimH) {
+            binding.bottomScrim.layoutParams = binding.bottomScrim.layoutParams.apply { height = bottomScrimH }
+        }
+
+        (binding.footerBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.bottomMargin != bottomSafe) {
+                lp.bottomMargin = bottomSafe
+                binding.footerBar.layoutParams = lp
+            }
+        }
+        val footerStart = dp(16) + leftSafe
+        val footerEnd = dp(16) + rightSafe
+        if (binding.footerBar.paddingLeft != footerStart || binding.footerBar.paddingRight != footerEnd) {
+            binding.footerBar.setPadding(footerStart, 0, footerEnd, 0)
+        }
+
+        (binding.seekPreviewChip.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val chipBottom = dp(132) + bottomSafe
+            if (lp.bottomMargin != chipBottom) {
+                lp.bottomMargin = chipBottom
+                binding.seekPreviewChip.layoutParams = lp
             }
         }
     }
@@ -346,6 +520,10 @@ class ReaderActivity : AppCompatActivity() {
                 if (!ready) showError(message) else toast(message)
             }
         }
+
+        override fun onInteractiveTouch() {
+            lastInteractiveTouchAt = android.os.SystemClock.uptimeMillis()
+        }
     }
 
     private data class LoadedBookBundle(
@@ -400,16 +578,24 @@ class ReaderActivity : AppCompatActivity() {
                     pageTracker = tracker
                     totalPages = tracker.totalPages
 
-                    val sameLayout = state.progress.layoutKey == key && state.progress.chapterPage > 0
-                    val targetPage = if (sameLayout) (state.progress.chapterPage - 1).coerceAtLeast(0) else null
-                    val targetOffset = if (!sameLayout && state.progress.charOffset > 0) state.progress.charOffset else null
-                    dispatchChapterToWebView(
-                        index = bundle.initialChapterIndex,
-                        chapter = bundle.initialChapter,
-                        targetPage = targetPage,
-                        targetOffset = targetOffset,
-                        targetAnchor = null
-                    )
+                    val jumpCh = intent.getIntExtra("jumpChapter", -1)
+                    val jumpOff = intent.getIntExtra("jumpOffset", 0)
+                    if (jumpCh >= 0 && jumpCh in bundle.meta.chapters.indices) {
+                        intent.removeExtra("jumpChapter")
+                        intent.removeExtra("jumpOffset")
+                        openChapter(jumpCh, targetOffset = jumpOff)
+                    } else {
+                        val sameLayout = state.progress.layoutKey == key && state.progress.chapterPage > 0
+                        val targetPage = if (sameLayout) (state.progress.chapterPage - 1).coerceAtLeast(0) else null
+                        val targetOffset = if (!sameLayout && state.progress.charOffset > 0) state.progress.charOffset else null
+                        dispatchChapterToWebView(
+                            index = bundle.initialChapterIndex,
+                            chapter = bundle.initialChapter,
+                            targetPage = targetPage,
+                            targetOffset = targetOffset,
+                            targetAnchor = null
+                        )
+                    }
                 }
             }.onFailure { e ->
                 showError(e.message ?: getString(R.string.parse_failed))
@@ -424,6 +610,21 @@ class ReaderActivity : AppCompatActivity() {
         targetOffset: Int? = null,
         targetAnchor: String? = null
     ) {
+        if (isNativeTxt) {
+            currentChapterData = chapter
+            chapterIndex = index
+            val title = displayChapterName(index, chapter.title)
+            binding.nativeTxtView.loadChapter(
+                index = index,
+                title = title,
+                text = chapter.text,
+                readerSettings = settings,
+                notes = state.notes,
+                targetPage = targetPage,
+                targetOffset = targetOffset
+            )
+            return
+        }
         val action = {
             val wv = webView
             if (!isFinishing && !isDestroyed && wv != null) {
@@ -546,9 +747,13 @@ class ReaderActivity : AppCompatActivity() {
 
     private fun applyParsedMetadata(p: ParsedBook) {
         var changed = false
-        if (p.title.isNotBlank() && book.title != p.title) { book.title = p.title; changed = true }
-        if (p.author.isNotBlank() && book.author != p.author) { book.author = p.author; changed = true }
-        if (p.coverFile != null && book.coverPath != p.coverFile.absolutePath) {
+        if (book.title.isBlank() && p.title.isNotBlank()) { book.title = p.title; changed = true }
+        if ((book.author.isBlank() || book.author == "未知作者") &&
+            p.author.isNotBlank() && p.author != "未知作者"
+        ) {
+            book.author = p.author; changed = true
+        }
+        if (book.coverPath.isNullOrBlank() && p.coverFile != null) {
             book.coverPath = p.coverFile.absolutePath; changed = true
         }
         if (book.charCount != p.charCount) { book.charCount = p.charCount; changed = true }
@@ -561,8 +766,16 @@ class ReaderActivity : AppCompatActivity() {
 
     private fun showPdf(p: ParsedBook) {
         totalPages = p.pageCount.coerceAtLeast(1)
-        currentPage = (state.progress.page - 1).coerceIn(0, totalPages - 1)
+        val jumpPage = intent.getIntExtra("jumpChapter", -1)
+        currentPage = if (jumpPage in 0 until totalPages) {
+            intent.removeExtra("jumpChapter")
+            intent.removeExtra("jumpOffset")
+            jumpPage
+        } else {
+            (state.progress.page - 1).coerceIn(0, totalPages - 1)
+        }
         binding.pdfView.nightInvert = settings.pdfNightInvert
+        binding.pdfView.autoCrop = settings.pdfAutoCrop
         binding.pdfView.onPageChanged = { page ->
             currentPage = page
             percent = if (totalPages > 0) (page + 1f) / totalPages else 0f
@@ -581,13 +794,19 @@ class ReaderActivity : AppCompatActivity() {
             showError(getString(R.string.pdf_broken))
             return
         }
-        pdfTextRepository = PdfTextRepository(File(book.filePath))
         preparedPaged()
     }
 
     private fun showComic(p: ParsedBook) {
         totalPages = p.pageCount.coerceAtLeast(1)
-        currentPage = (state.progress.page - 1).coerceIn(0, totalPages - 1)
+        val jumpPage = intent.getIntExtra("jumpChapter", -1)
+        currentPage = if (jumpPage in 0 until totalPages) {
+            intent.removeExtra("jumpChapter")
+            intent.removeExtra("jumpOffset")
+            jumpPage
+        } else {
+            (state.progress.page - 1).coerceIn(0, totalPages - 1)
+        }
         binding.comicView.onPageError = { message ->
             runOnUiThread {
                 if (!isFinishing) toast(message)
@@ -735,7 +954,6 @@ class ReaderActivity : AppCompatActivity() {
         binding.menuToc.setOnClickListener { showToc() }
         binding.menuAppearance.setOnClickListener { showAppearance() }
         binding.menuSettings.setOnClickListener { showSettings() }
-        binding.menuTts.setOnClickListener { showTts() }
         binding.pageIndicator.setOnClickListener { showJumpDialog() }
         binding.pdfNoteBadge.setOnClickListener {
             val notes = state.notes.filter { it.chapterIndex == currentPage }
@@ -823,24 +1041,15 @@ class ReaderActivity : AppCompatActivity() {
         binding.footerBattery.visibility = if (showExtra) View.VISIBLE else View.INVISIBLE
     }
 
-    private fun previewImageFile(): File = File(Store.cacheDir, "preview_${book.id}.webp")
-
-    private fun previewMetaFile(): File = File(Store.cacheDir, "preview_${book.id}.meta")
-
     private fun loadCachedPagePreviewAsync() {
         if (isPaged || state.progress.page <= 0) return
         val expectedPage = state.progress.page
         val expectedSig = "${settings.themeId}|${readerLayoutKey()}"
         lifecycleScope.launch {
             val bmp = withContext(Dispatchers.IO) {
-                val meta = runCatching { previewMetaFile().readText() }.getOrNull() ?: return@withContext null
-                val parts = meta.split("|", limit = 3)
-                if (parts.size < 2) return@withContext null
-                if (parts[0].toIntOrNull() != expectedPage || parts[1] != expectedSig) return@withContext null
-                val file = previewImageFile()
-                if (!file.isFile || file.length() == 0L) return@withContext null
-                val options = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
-                runCatching { BitmapFactory.decodeFile(file.absolutePath, options) }.getOrNull()
+                com.moyue.reader.reader.ReaderSnapshotHelper.loadMatching(
+                    book.id, expectedPage, expectedSig
+                )
             }
             if (bmp == null) return@launch
             if (ready || errorShown || isFinishing || isDestroyed) {
@@ -874,28 +1083,11 @@ class ReaderActivity : AppCompatActivity() {
     private fun capturePagePreview() {
         if (isPaged || !ready || errorShown) return
         val source = webView ?: return
-        val w = source.width
-        val h = source.height
-        if (w <= 0 || h <= 0) return
-        val bitmap = runCatching {
-            Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565).also {
-                source.draw(Canvas(it))
-            }
-        }.getOrNull() ?: return
         val page = currentPage + 1
         val signature = "${settings.themeId}|${readerLayoutKey()}"
-        val imgFile = previewImageFile()
-        val metaFile = previewMetaFile()
-        snapshotExecutor.execute {
-            runCatching {
-                FileOutputStream(imgFile).use {
-                    @Suppress("DEPRECATION")
-                    bitmap.compress(Bitmap.CompressFormat.WEBP, 75, it)
-                }
-                metaFile.writeText("$page|$signature|0")
-            }
-            bitmap.recycle()
-        }
+        com.moyue.reader.reader.ReaderSnapshotHelper.captureAndSaveAsync(
+            book.id, source, page, signature
+        )
     }
 
     private fun setupLoadingPanel(background: Int) {
@@ -951,69 +1143,53 @@ class ReaderActivity : AppCompatActivity() {
         })
     }
 
-    @SuppressLint("ClickableViewAccessibility")
+    private fun showGestureHud(text: String) {
+        if (!::binding.isInitialized) return
+        binding.gestureHud.text = text
+        binding.gestureHud.visibility = View.VISIBLE
+        hudHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (::binding.isInitialized) binding.gestureHud.visibility = View.GONE
+        }
+        hudHideRunnable = r
+        mainHandler.postDelayed(r, 900L)
+    }
+
+    private fun ensureGestureController(): com.moyue.reader.reader.ReaderGestureController {
+        return gestureController ?: com.moyue.reader.reader.ReaderGestureController(
+            context = this,
+            settings = settings,
+            isReady = { ready },
+            isInteractiveTouchRecent = {
+                (android.os.SystemClock.uptimeMillis() - lastInteractiveTouchAt) < 600L
+            },
+            onZoneTap = { w, h, x, y -> handleZoneTap(w, h, x, y) },
+            onSwipeTurn = { delta -> turnPage(delta) },
+            onBrightnessPreview = { b ->
+                applyBrightness()
+                showGestureHud("亮度 ${(b * 100).roundToInt()}%")
+            },
+            onBrightnessCommit = { Store.saveSettings() },
+            onFontSizePreview = { size ->
+                showGestureHud("字号 ${String.format(Locale.US, "%.1f", size)}")
+                scheduleApplyStyle()
+            },
+            onFontSizeCommit = {
+                Store.saveSettings()
+                applyReaderSettings()
+            },
+            onChapterLinkLongPress = { url -> handleChapterLinkUrl(url) }
+        ).also { gestureController = it }
+    }
+
     private fun setupTapZones(view: View) {
-        val slop = ViewConfiguration.get(this).scaledTouchSlop
-        val swipeMinDist = dp(48).toFloat()
-        var downX = 0f
-        var downY = 0f
-        var downAt = 0L
-        var moved = false
-        var multiTouch = false
-        if (view is WebView) {
-            view.setOnLongClickListener { v ->
-                val hit = (v as WebView).hitTestResult
-                val type = hit.type
-                @Suppress("DEPRECATION")
-                if (type == WebView.HitTestResult.ANCHOR_TYPE ||
-                    type == WebView.HitTestResult.SRC_ANCHOR_TYPE
-                ) {
-                    val url = hit.extra.orEmpty()
-                    if (url.startsWith("chapter://")) {
-                        handleChapterLinkUrl(url)
-                        true
-                    } else false
-                } else false
-            }
-        }
-        view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.x
-                    downY = event.y
-                    downAt = System.currentTimeMillis()
-                    moved = false
-                    multiTouch = false
-                }
-                MotionEvent.ACTION_POINTER_DOWN -> {
-                    multiTouch = true
-                    moved = true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (abs(event.x - downX) > slop || abs(event.y - downY) > slop) moved = true
-                }
-                MotionEvent.ACTION_UP -> {
-                    val elapsed = System.currentTimeMillis() - downAt
-                    if (!moved && !multiTouch && elapsed < 420 && settings.tapZoneEnabled && ready) {
-                        handleZoneTap(v.width, v.height, event.x, event.y)
-                    } else if (moved && !multiTouch && elapsed < 600 && settings.swipePageTurn && ready) {
-                        val zoomed = (v as? ImageZoomView)?.isZoomed() == true
-                        if (!zoomed) {
-                            val dx = event.x - downX
-                            val dy = event.y - downY
-                            if (abs(dx) >= swipeMinDist && abs(dx) > abs(dy) * 1.35f) {
-                                turnPage(if (dx < 0) 1 else -1)
-                            }
-                        }
-                    }
-                }
-            }
-            false
-        }
+        val allowPinchFont = !isPaged && (view is WebView || view is com.moyue.reader.reader.NativeTxtPageView)
+        val allowNativeSwipe = isPaged
+        ensureGestureController().attach(view, allowPinchFontSize = allowPinchFont, allowNativeSwipe = allowNativeSwipe)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (ready && settings.volumeKeyPageTurn && !ttsPlaying) {
+        if (ready && settings.volumeKeyPageTurn) {
             when (keyCode) {
                 KeyEvent.KEYCODE_VOLUME_UP -> {
                     turnPage(-1)
@@ -1029,7 +1205,7 @@ class ReaderActivity : AppCompatActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (ready && settings.volumeKeyPageTurn && !ttsPlaying &&
+        if (ready && settings.volumeKeyPageTurn &&
             (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
         ) {
             return true
@@ -1039,6 +1215,13 @@ class ReaderActivity : AppCompatActivity() {
 
     private fun handleZoneTap(width: Int, height: Int, x: Float, y: Float) {
         if (width <= 0 || height <= 0) return
+        if (isNativeTxt) {
+            val hitNoteId = binding.nativeTxtView.hitTestNoteAt(x, y)
+            if (hitNoteId != null) {
+                state.notes.firstOrNull { it.id == hitNoteId }?.let { showNoteDetail(it) }
+                return
+            }
+        }
         val col = (x / width * 3).toInt().coerceIn(0, 2)
         val row = (y / height * 3).toInt().coerceIn(0, 2)
         val action = TapAction.from(settings.tapActions.getOrNull(row * 3 + col))
@@ -1052,7 +1235,6 @@ class ReaderActivity : AppCompatActivity() {
             TapAction.TOC -> showToc()
             TapAction.APPEARANCE -> showAppearance()
             TapAction.SETTINGS -> showSettings()
-            TapAction.TTS -> showTts()
         }
     }
 
@@ -1061,6 +1243,8 @@ class ReaderActivity : AppCompatActivity() {
         if (isPaged) {
             val next = (currentPage + delta).coerceIn(0, totalPages - 1)
             if (next != currentPage) showPagedPage(next)
+        } else if (isNativeTxt) {
+            if (delta > 0) binding.nativeTxtView.nextPage() else binding.nativeTxtView.prevPage()
         } else {
             webView?.evaluateJavascript(
                 if (delta > 0) "Reader.nextPage()" else "Reader.prevPage()",
@@ -1128,39 +1312,6 @@ class ReaderActivity : AppCompatActivity() {
             val target = uri.host?.toIntOrNull() ?: return
             handleChapterLinkTarget(target, uri.fragment.orEmpty())
         }
-    }
-
-    private fun ensureTts(): ReaderTts {
-        tts?.let { return it }
-        TtsService.actionListener = object : TtsService.ActionListener {
-            override fun onTogglePause() {
-                runOnUiThread {
-                    if (ttsPlaying) pauseTts() else startTts()
-                }
-            }
-
-            override fun onStopTts() {
-                runOnUiThread { stopTts() }
-            }
-        }
-        val engine = ReaderTts(
-            this,
-            onReady = { ok ->
-                ttsReady = ok
-                if (!ok) toast(getString(R.string.tts_unavailable))
-            },
-            onFinished = { onTtsFinished() },
-            onFocusLost = {
-                if (ttsPlaying) {
-                    ttsPlaying = false
-                    ttsSelectionOnly = false
-                    ttsSheet?.setStatus("已因其他音频暂停")
-                    TtsService.update(this, book.title, "已暂停 · $chapterName", false, book.id)
-                }
-            }
-        )
-        tts = engine
-        return engine
     }
 
     private fun isVolumeTitle(title: String): Boolean = VOLUME_REGEX.matches(title.trim())
@@ -1232,6 +1383,7 @@ class ReaderActivity : AppCompatActivity() {
         binding.errorPanel.setBackgroundColor(bg)
         binding.pdfView.pageBackground = bg
         binding.pdfView.nightInvert = settings.pdfNightInvert
+        binding.pdfView.autoCrop = settings.pdfAutoCrop
         binding.comicView.pageBackground = bg
         binding.comicView.canvasColor = bg
         binding.topScrim.background = GradientDrawable(
@@ -1242,8 +1394,9 @@ class ReaderActivity : AppCompatActivity() {
             GradientDrawable.Orientation.BOTTOM_TOP,
             intArrayOf(alpha(bg, 0xF2), Color.TRANSPARENT)
         )
-        window.statusBarColor = bg
-        window.navigationBarColor = bg
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        window.setBackgroundDrawable(ColorDrawable(bg))
         val controller = WindowInsetsControllerCompat(window, binding.readerRoot)
         controller.isAppearanceLightStatusBars = lightBg
         controller.isAppearanceLightNavigationBars = lightBg
@@ -1262,11 +1415,14 @@ class ReaderActivity : AppCompatActivity() {
         tintMenu(binding.menuToc, dim)
         tintMenu(binding.menuAppearance, dim)
         tintMenu(binding.menuSettings, dim)
-        tintMenu(binding.menuTts, dim)
         binding.errorTitle.setTextColor(fg)
         binding.errorMessage.setTextColor(alpha(fg, 0x99))
-        binding.pageIndicator.setTextColor(if (lightBg) Color.parseColor("#F4EEE2") else Color.parseColor("#E9E1D4"))
-        binding.pageIndicator.background = ContextCompat.getDrawable(this, R.drawable.bg_page_indicator)
+        binding.pageIndicator.setTextColor(alpha(fg, 0xCC))
+        binding.pageIndicator.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(12).toFloat()
+            setColor(alpha(fg, if (lightBg) 0x12 else 0x1E))
+        }
         binding.pdfNoteBadge.background = ContextCompat.getDrawable(this, R.drawable.bg_page_indicator)
     }
 
@@ -1281,7 +1437,7 @@ class ReaderActivity : AppCompatActivity() {
         }
     }
 
-    private fun applySystemBars() {
+    private fun applySystemBars(relayout: Boolean = false) {
         val controller = WindowInsetsControllerCompat(window, binding.readerRoot)
         if (settings.hideSystemBars) {
             controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -1290,13 +1446,22 @@ class ReaderActivity : AppCompatActivity() {
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
-        mainHandler.postDelayed({ relayoutText() }, 240)
+        applyEdgeInsets()
+        if (relayout) {
+            pageTracker?.resetForStyleChange()
+            lastWebLayoutSignature = ""
+            mainHandler.postDelayed({ relayoutText() }, 240)
+        }
     }
 
     private fun relayoutText() {
         if (!::binding.isInitialized || isFinishing || isDestroyed) return
         if (!isPaged && ready) {
-            webView?.evaluateJavascript("Reader.relayout()", null)
+            if (isNativeTxt) {
+                binding.nativeTxtView.applyStyle(settings)
+            } else {
+                webView?.evaluateJavascript("Reader.relayout()", null)
+            }
         }
     }
 
@@ -1307,9 +1472,17 @@ class ReaderActivity : AppCompatActivity() {
         applyKeepScreen()
         updateFooterTimeAndBattery()
         if (applyWebStyle && !isPaged && ready) {
-            pageTracker?.resetForStyleChange()
-            val json = ReaderAssets.styleJson(settings)
-            webView?.evaluateJavascript("Reader.setStyle($json)", null)
+            val layoutSig = readerLayoutKey()
+            if (layoutSig != lastWebLayoutSignature) {
+                lastWebLayoutSignature = layoutSig
+                pageTracker?.resetForStyleChange()
+            }
+            if (isNativeTxt) {
+                binding.nativeTxtView.applyStyle(settings)
+            } else {
+                val json = ReaderAssets.styleJson(settings)
+                webView?.evaluateJavascript("Reader.setStyle($json)", null)
+            }
         }
     }
 
@@ -1343,11 +1516,15 @@ class ReaderActivity : AppCompatActivity() {
                     if (ext !in setOf("ttf", "otf", "woff", "woff2")) {
                         throw IllegalArgumentException("请选择 .ttf / .otf / .woff2 字体文件")
                     }
-                    val safeName = "custom_font.$ext"
+                    val safeName = "custom_font_${System.currentTimeMillis()}.$ext"
                     val target = File(Store.fontsDir, safeName)
                     contentResolver.openInputStream(uri)?.use { input ->
                         target.outputStream().use { output -> input.copyTo(output) }
                     } ?: throw IllegalArgumentException("无法读取字体文件")
+                    // Clean up previous custom font files so storage stays tidy
+                    Store.fontsDir.listFiles().orEmpty()
+                        .filter { it.isFile && it.name != safeName && it.name.startsWith("custom_font") }
+                        .forEach { runCatching { it.delete() } }
                     target to displayName
                 }
             }
@@ -1386,7 +1563,7 @@ class ReaderActivity : AppCompatActivity() {
             settings,
             isPdf = isPdf,
             onLive = { scheduleApplyStyle() },
-            onHideBarsChanged = { applySystemBars() },
+            onHideBarsChanged = { applySystemBars(relayout = true) },
             onSave = {
                 Store.saveSettings()
                 applyReaderSettings()
@@ -1411,11 +1588,28 @@ class ReaderActivity : AppCompatActivity() {
             },
             onRestore = {
                 Store.saveSettings()
-                applyReaderSettings()
-                applySystemBars()
+                val wantNative = book.format == BookFormat.TXT && settings.nativeTxtEngine && settings.readingMode != "scroll"
+                if (wantNative != isNativeTxt) {
+                    saveProgress(true)
+                    settingsSheet?.dismiss()
+                    recreate()
+                } else {
+                    applyReaderSettings()
+                    applySystemBars(relayout = true)
+                }
             },
             onImportFont = {
                 fontPickerLauncher.launch(arrayOf("*/*"))
+            },
+            onEngineToggled = {
+                Store.saveSettings()
+                saveProgress(true)
+                if (book.format == BookFormat.TXT) {
+                    settingsSheet?.dismiss()
+                    recreate()
+                } else {
+                    applyReaderSettings()
+                }
             }
         ).also { it.show() }
     }
@@ -1429,8 +1623,9 @@ class ReaderActivity : AppCompatActivity() {
         if (state.notes.isNotEmpty() || state.bookmarks.isNotEmpty()) {
             popup.menu.add(0, 6, 3, "导出本书笔记")
         }
-        if (isPaged) popup.menu.add(0, 4, 4, getString(R.string.add_page_note))
-        if (isPaged) popup.menu.add(0, 5, 5, getString(R.string.open_page_image))
+        popup.menu.add(0, 7, 4, "重新解析本书缓存")
+        if (isPaged) popup.menu.add(0, 4, 5, getString(R.string.add_page_note))
+        if (isPaged) popup.menu.add(0, 5, 6, getString(R.string.open_page_image))
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> showSearch("")
@@ -1445,6 +1640,12 @@ class ReaderActivity : AppCompatActivity() {
                 )
                 5 -> showFullPageImage()
                 6 -> exportNotesLauncher.launch("${book.title}_笔记.md")
+                7 -> {
+                    saveProgress(true)
+                    Store.clearBookCacheOnly(book.id)
+                    toast("缓存已清理，正在重新解析…")
+                    recreate()
+                }
             }
             true
         }
@@ -1517,7 +1718,11 @@ class ReaderActivity : AppCompatActivity() {
         }
         val (targetCh, localPage) = tracker.locateGlobalPage(page)
         if (targetCh == chapterIndex) {
-            webView?.evaluateJavascript("Reader.goToLocalPage($localPage)", null)
+            if (isNativeTxt) {
+                binding.nativeTxtView.goToLocalPage(localPage)
+            } else {
+                webView?.evaluateJavascript("Reader.goToLocalPage($localPage)", null)
+            }
             hideJumpOverlayIfReached()
         } else {
             openChapter(targetCh, targetPage = localPage)
@@ -1601,7 +1806,6 @@ class ReaderActivity : AppCompatActivity() {
                     it.explain(info.text, displayChapterName(info.chapterIndex, info.chapterTitle))
                 }
             }
-            "read" -> speakSelection(info.text)
             "search" -> {
                 MaterialAlertDialogBuilder(this)
                     .setTitle("搜索选中的文字")
@@ -1657,6 +1861,10 @@ class ReaderActivity : AppCompatActivity() {
                     )
                 }.getOrNull()
             }
+            if (isFinishing || isDestroyed) {
+                bitmap?.recycle()
+                return@launch
+            }
             if (bitmap == null) {
                 toast("插图无法解码")
             } else {
@@ -1671,6 +1879,29 @@ class ReaderActivity : AppCompatActivity() {
         toast(getString(R.string.selection_copy_done))
     }
 
+    private fun ensureNotesCoordinator(): com.moyue.reader.reader.ReaderNotesCoordinator {
+        return notesCoordinator ?: com.moyue.reader.reader.ReaderNotesCoordinator(
+            activity = this,
+            book = book,
+            state = state,
+            isPaged = isPaged,
+            onNotesChanged = {
+                renderNotes()
+                updatePdfNoteBadge()
+            },
+            onKeyboardToggle = { open ->
+                if (open && ready) {
+                    webView?.evaluateJavascript(
+                        "Reader.pinPage(${(chapterPage - 1).coerceAtLeast(0)}); Reader.setKeyboardOpen(true)",
+                        null
+                    )
+                } else if (!open && ready) {
+                    webView?.evaluateJavascript("Reader.setKeyboardOpen(false)", null)
+                }
+            }
+        ).also { notesCoordinator = it }
+    }
+
     private fun showNoteEditor(
         chapter: Int,
         start: Int,
@@ -1680,121 +1911,22 @@ class ReaderActivity : AppCompatActivity() {
         title: String,
         existing: Note?
     ) {
-        val density = resources.displayMetrics.density
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(6), dp(20), 0)
-        }
-        val quote = TextView(this).apply {
-            text = selectedText.take(260)
-            textSize = 12f
-            setTextColor(ContextCompat.getColor(this@ReaderActivity, R.color.ink_soft))
-            setBackgroundColor(ContextCompat.getColor(this@ReaderActivity, R.color.paper_deep))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-        }
-        val edit = EditText(this).apply {
-            hint = getString(R.string.note_hint)
-            setText(existing?.content ?: "")
-            minLines = 4
-            maxLines = 8
-            gravity = Gravity.TOP
-            textSize = 13f
-            setTextColor(ContextCompat.getColor(this@ReaderActivity, R.color.ink))
-            setHintTextColor(ContextCompat.getColor(this@ReaderActivity, R.color.muted))
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            setBackgroundColor(Color.TRANSPARENT)
-        }
-        container.addView(quote, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        container.addView(edit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (140 * density).toInt()).apply {
-            topMargin = dp(10)
-        })
-        val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle(if (existing == null) getString(R.string.note_title) else "编辑笔记")
-            .setView(container)
-            .setNegativeButton(R.string.cancel, null)
-            .setPositiveButton(R.string.save, null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val content = edit.text.toString().trim()
-                if (content.isEmpty()) {
-                    edit.error = "写点什么吧"
-                } else {
-                    if (existing != null) {
-                        existing.content = content
-                    } else {
-                        state.notes.add(
-                            Note(
-                                id = UUID.randomUUID().toString(),
-                                chapterIndex = chapter,
-                                startOffset = start,
-                                endOffset = end,
-                                selectedText = selectedText,
-                                content = content,
-                                page = page,
-                                chapterTitle = title
-                            )
-                        )
-                    }
-                    Store.saveState(book.id)
-                    renderNotes()
-                    updatePdfNoteBadge()
-                    toast(getString(R.string.note_saved))
-                    dialog.dismiss()
-                }
-            }
-        }
-        if (!isPaged && ready) {
-            webView?.evaluateJavascript(
-                "Reader.pinPage(${(chapterPage - 1).coerceAtLeast(0)}); Reader.setKeyboardOpen(true)",
-                null
-            )
-        }
-        dialog.setOnDismissListener {
-            if (!isPaged && ready) {
-                webView?.evaluateJavascript("Reader.setKeyboardOpen(false)", null)
-            }
-        }
-        dialog.show()
+        ensureNotesCoordinator().showEditor(chapter, start, end, selectedText, page, title, existing)
     }
 
     private fun showNoteDetail(note: Note) {
-        val message = buildString {
-            if (note.selectedText.isNotBlank()) {
-                append("「").append(note.selectedText.take(160)).append("」\n\n")
-            }
-            append(note.content)
-        }
-        MaterialAlertDialogBuilder(this)
-            .setTitle(getString(R.string.note_at, note.chapterTitle.ifBlank { "第 ${note.chapterIndex + 1} 章" }))
-            .setMessage(message)
-            .setNegativeButton(R.string.close, null)
-            .setNeutralButton(R.string.delete) { _, _ ->
-                state.notes.removeAll { it.id == note.id }
-                Store.saveState(book.id)
-                renderNotes()
-                updatePdfNoteBadge()
-                toast(getString(R.string.note_deleted))
-            }
-            .setPositiveButton("编辑") { _, _ ->
-                showNoteEditor(
-                    note.chapterIndex,
-                    note.startOffset,
-                    note.endOffset,
-                    note.selectedText,
-                    note.page,
-                    note.chapterTitle,
-                    note
-                )
-            }
-            .show()
+        ensureNotesCoordinator().showDetail(note)
     }
 
     private fun renderNotes() {
         if (!isPaged && ready) {
-            val chapterNotes = state.notes.filter { it.chapterIndex == chapterIndex }
-            val json = ReaderAssets.notesJson(chapterNotes)
-            webView?.evaluateJavascript("Reader.setNotes($json)", null)
+            if (isNativeTxt) {
+                binding.nativeTxtView.setNotes(state.notes)
+            } else {
+                val chapterNotes = state.notes.filter { it.chapterIndex == chapterIndex }
+                val json = ReaderAssets.notesJson(chapterNotes)
+                webView?.evaluateJavascript("Reader.setNotes($json)", null)
+            }
         }
     }
 
@@ -1945,7 +2077,9 @@ class ReaderActivity : AppCompatActivity() {
         if (isPaged) return
         if (push) pushJump()
         if (chapter == chapterIndex) {
-            if (anchor.isNotBlank()) {
+            if (isNativeTxt) {
+                binding.nativeTxtView.goToLocalPage(0)
+            } else if (anchor.isNotBlank()) {
                 webView?.evaluateJavascript("Reader.goToLocalAnchor(${gson.toJson(anchor)})", null)
             } else {
                 webView?.evaluateJavascript("Reader.goToLocalPage(0)", null)
@@ -1960,7 +2094,11 @@ class ReaderActivity : AppCompatActivity() {
         if (isPaged) return
         if (push) pushJump()
         if (chapter == chapterIndex) {
-            webView?.evaluateJavascript("Reader.goToLocalOffset($offset)", null)
+            if (isNativeTxt) {
+                binding.nativeTxtView.goToLocalOffset(offset)
+            } else {
+                webView?.evaluateJavascript("Reader.goToLocalOffset($offset)", null)
+            }
         } else {
             openChapter(chapter, targetOffset = offset)
         }
@@ -1985,202 +2123,6 @@ class ReaderActivity : AppCompatActivity() {
         updateBookmarkState()
         updatePdfNoteBadge()
         scheduleSave()
-    }
-
-    private fun showPdfPageTextForTts(page: Int) {
-        val repo = pdfTextRepository ?: return
-        lifecycleScope.launch {
-            val text = withContext(Dispatchers.IO) { runCatching { repo.pageText(page) }.getOrDefault("") }
-            if (!ttsPlaying || currentPage != page) return@launch
-            if (text.isBlank()) {
-                if (page < totalPages - 1) {
-                    showPagedPage(page + 1)
-                    showPdfPageTextForTts(page + 1)
-                } else {
-                    finishTts()
-                }
-            } else {
-                tts?.speak(text, settings.ttsSpeed)
-                val status = "正在朗读 · 第 ${page + 1} 页"
-                ttsSheet?.setStatus(status)
-                TtsService.update(this@ReaderActivity, book.title, status, true, book.id)
-            }
-        }
-    }
-
-    private fun showTts() {
-        if (isComic) {
-            toast(getString(R.string.comic_tts_unsupported))
-            return
-        }
-        ensureTts().initialize()
-        showBars(false)
-        ttsSheet = TtsSheet(
-            this,
-            settings,
-            selectedTimerMode = ttsTimerMode,
-            onPlay = { startTts() },
-            onPause = { pauseTts() },
-            onStop = { stopTts() },
-            onTimerSelected = { mode -> applyTtsTimer(mode) }
-        ).also {
-            it.show()
-            it.setStatus(
-                if (ttsPlaying) "正在朗读" else
-                    "${tts?.engineName ?: "朗读"} · 从当前页开始"
-            )
-        }
-    }
-
-    private fun applyTtsTimer(mode: Int) {
-        ttsTimerMode = mode
-        ttsTimerRunnable?.let { mainHandler.removeCallbacks(it) }
-        ttsTimerRunnable = null
-        when {
-            mode == TtsSheet.TIMER_OFF -> toast("已关闭定时停止")
-            mode == TtsSheet.TIMER_CHAPTER -> toast("将在读完本章后自动停止")
-            mode > 0 -> {
-                val r = Runnable {
-                    if (ttsPlaying) {
-                        stopTts()
-                        toast("定时朗读时间已到，已停止朗读")
-                    }
-                    ttsTimerMode = TtsSheet.TIMER_OFF
-                    ttsSheet?.setTimerLabel("关闭")
-                }
-                ttsTimerRunnable = r
-                mainHandler.postDelayed(r, mode * 60_000L)
-                toast("已设置 $mode 分钟后自动停止朗读")
-            }
-        }
-    }
-
-    private fun speakSelection(text: String) {
-        if (isComic) {
-            toast(getString(R.string.comic_tts_unsupported))
-            return
-        }
-        if (text.isBlank()) return
-        ensureTts().initialize()
-        ttsSelectionOnly = true
-        ttsPlaying = true
-        tts?.speak(text, settings.ttsSpeed)
-        ttsSheet?.setStatus("正在朗读选中的文字")
-        TtsService.update(this, book.title, "正在朗读选中文字", true, book.id)
-        if (!ttsReady) toast("内置语音正在准备，稍后会开始朗读")
-    }
-
-    private fun startTts() {
-        if (!ready) return
-        if (isComic) {
-            toast(getString(R.string.comic_tts_unsupported))
-            return
-        }
-        ensureTts().initialize()
-        ttsSelectionOnly = false
-        ttsPlaying = true
-        ttsSheet?.setStatus("准备朗读…")
-        if (isPdf) {
-            showPdfPageTextForTts(currentPage)
-            return
-        }
-        webView?.evaluateJavascript("Reader.readText()") { raw ->
-            val info = parseReadText(raw)
-            if (info == null || info.text.isBlank()) {
-                advanceTtsToNextChapter()
-            } else {
-                tts?.speak(info.text, settings.ttsSpeed)
-                val status = "正在朗读 · ${info.title}"
-                ttsSheet?.setStatus(status)
-                TtsService.update(this, book.title, status, true, book.id)
-            }
-        }
-    }
-
-    private fun advanceTtsToNextChapter() {
-        val meta = bookMeta
-        if (meta == null || chapterIndex >= meta.chapters.lastIndex) {
-            finishTts()
-            return
-        }
-        val next = chapterIndex + 1
-        lifecycleScope.launch {
-            val ch = withContext(Dispatchers.IO) { BookCache.loadChapter(book.id, next, meta) }
-            if (!ttsPlaying || isFinishing || isDestroyed) return@launch
-            if (ch == null) {
-                finishTts()
-                return@launch
-            }
-            dispatchChapterToWebView(next, ch, targetPage = 0)
-            if (ch.text.isNotBlank()) {
-                tts?.speak(ch.text, settings.ttsSpeed)
-                val status = "正在朗读 · ${displayChapterName(next, ch.title)}"
-                ttsSheet?.setStatus(status)
-                TtsService.update(this@ReaderActivity, book.title, status, true, book.id)
-            } else {
-                chapterIndex = next
-                advanceTtsToNextChapter()
-            }
-        }
-    }
-
-    private fun parseReadText(raw: String): ReadTextInfo? {
-        return runCatching {
-            val inner = gson.fromJson(raw, String::class.java) ?: return null
-            gson.fromJson(inner, ReadTextInfo::class.java)
-        }.getOrNull()
-    }
-
-    private fun pauseTts() {
-        ttsPlaying = false
-        ttsSelectionOnly = false
-        tts?.stop()
-        ttsSheet?.setStatus("已暂停")
-        TtsService.update(this, book.title, "已暂停 · $chapterName", false, book.id)
-    }
-
-    private fun stopTts() {
-        ttsPlaying = false
-        ttsSelectionOnly = false
-        ttsTimerRunnable?.let { mainHandler.removeCallbacks(it) }
-        ttsTimerRunnable = null
-        ttsTimerMode = TtsSheet.TIMER_OFF
-        tts?.stop()
-        ttsSheet?.setStatus("已停止")
-        TtsService.stop(this)
-    }
-
-    private fun finishTts() {
-        ttsPlaying = false
-        ttsSelectionOnly = false
-        ttsSheet?.setStatus(getString(R.string.tts_finished))
-        TtsService.stop(this)
-        toast(getString(R.string.tts_finished))
-    }
-
-    private fun onTtsFinished() {
-        if (!ttsPlaying) return
-        if (ttsSelectionOnly) {
-            finishTts()
-            return
-        }
-        if (ttsTimerMode == TtsSheet.TIMER_CHAPTER) {
-            ttsTimerMode = TtsSheet.TIMER_OFF
-            ttsSheet?.setTimerLabel("关闭")
-            stopTts()
-            toast("本章朗读完毕，已按定时停止")
-            return
-        }
-        if (isPdf) {
-            if (currentPage < totalPages - 1) {
-                showPagedPage(currentPage + 1)
-                showPdfPageTextForTts(currentPage)
-            } else {
-                finishTts()
-            }
-            return
-        }
-        advanceTtsToNextChapter()
     }
 
     private fun showZonePreview() {
@@ -2220,7 +2162,7 @@ class ReaderActivity : AppCompatActivity() {
         binding.readerRoot.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         zoneOverlay = overlay
         mainHandler.postDelayed({
-            if (zoneOverlay === overlay) {
+            if (!isFinishing && !isDestroyed && ::binding.isInitialized && zoneOverlay === overlay) {
                 binding.readerRoot.removeView(overlay)
                 zoneOverlay = null
             }
@@ -2247,7 +2189,11 @@ class ReaderActivity : AppCompatActivity() {
             settings.fontFamily,
             settings.customFontName,
             if (settings.justify) 1 else 0,
+            if (settings.textIndent) 1 else 0,
+            String.format(Locale.US, "%.2f", settings.paragraphSpacing),
+            settings.readingMode,
             settings.imageScale,
+            if (settings.hideSystemBars) 1 else 0,
             w,
             h
         ).joinToString("|")
@@ -2274,9 +2220,13 @@ class ReaderActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        if (sessionStartedAtMs > 0L) {
+            val secs = (SystemClock.elapsedRealtime() - sessionStartedAtMs) / 1000L
+            Store.recordReadingSession(secs)
+            sessionStartedAtMs = 0L
+        }
         saveProgress(true)
         capturePagePreview()
-        ttsSheet?.dismiss()
         assistant?.dismiss()
         assistant = null
     }
@@ -2289,45 +2239,59 @@ class ReaderActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        sessionStartedAtMs = SystemClock.elapsedRealtime()
         if (!::binding.isInitialized) return
         applyBrightness()
         applyKeepScreen()
-        applySystemBars()
+        applySystemBars(relayout = false)
         updateFooterTimeAndBattery()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::binding.isInitialized && !isFinishing && !isDestroyed && settings.hideSystemBars) {
+            applySystemBars(relayout = false)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         if (!::binding.isInitialized) return
+        pageTracker?.resetForStyleChange()
+        lastWebLayoutSignature = ""
         applyWindowTheme()
-        applySystemBars()
+        applySystemBars(relayout = false)
         mainHandler.postDelayed({ relayoutText() }, 240)
     }
 
     override fun onDestroy() {
         chapterLoadJob?.cancel()
         prefetchJob?.cancel()
-        saveRunnable?.let { mainHandler.removeCallbacks(it) }
-        styleRunnable?.let { mainHandler.removeCallbacks(it) }
-        barsRunnable?.let { mainHandler.removeCallbacks(it) }
-        snapshotRunnable?.let { mainHandler.removeCallbacks(it) }
-        ttsTimerRunnable?.let { mainHandler.removeCallbacks(it) }
+        mainHandler.removeCallbacksAndMessages(null)
         cancelLoadTimeout()
         if (footerReceiverRegistered) {
             runCatching { unregisterReceiver(footerReceiver) }
             footerReceiverRegistered = false
         }
-        saveProgress(true)
-        ready = false
-        TtsService.actionListener = null
-        TtsService.stop(this)
-        tts?.shutdown()
-        tts = null
-        pdfTextRepository?.close()
-        pdfTextRepository = null
-        binding.comicView.close()
+        tocSheet?.dismiss()
+        tocSheet = null
+        appearanceSheet?.dismiss()
+        appearanceSheet = null
+        settingsSheet?.dismiss()
+        settingsSheet = null
+        searchSheet?.dismiss()
+        searchSheet = null
         assistant?.dismiss()
-        hidePagePreview()
+        assistant = null
+        if (::binding.isInitialized) {
+            saveProgress(true)
+            ready = false
+            binding.comicView.release()
+            binding.pdfView.release()
+            hidePagePreview()
+        } else {
+            ready = false
+        }
         ReaderWebViewPool.release(webView, webBridgeListener)
         webView = null
         super.onDestroy()
@@ -2357,8 +2321,5 @@ class ReaderActivity : AppCompatActivity() {
         private val VOLUME_REGEX = Regex(
             "^\\s*第[0-9零〇一二三四五六七八九十百千万两]+[卷部篇集册](?:[\\s　:：·、.].*)?$"
         )
-        private val snapshotExecutor = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "moyue-snapshot").apply { isDaemon = true }
-        }
     }
 }

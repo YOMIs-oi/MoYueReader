@@ -18,11 +18,19 @@ class App : Application() {
         lateinit var instance: App
             private set
 
-        private val pdfBoxReady = AtomicBoolean(false)
+        @Volatile
+        private var pdfBoxReady = false
+        private val pdfBoxLock = Any()
 
         fun ensurePdfBox() {
-            if (pdfBoxReady.compareAndSet(false, true)) {
-                runCatching { PDFBoxResourceLoader.init(instance) }
+            if (pdfBoxReady) return
+            synchronized(pdfBoxLock) {
+                if (pdfBoxReady) return
+                val ok = runCatching {
+                    PDFBoxResourceLoader.init(instance)
+                    true
+                }.getOrDefault(false)
+                if (ok) pdfBoxReady = true
             }
         }
 

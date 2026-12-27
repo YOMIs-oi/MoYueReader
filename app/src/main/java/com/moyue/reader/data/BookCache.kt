@@ -30,6 +30,9 @@ object BookCache {
 
     private val metaMemCache = LruCache<String, BookMeta>(8)
     private val chapterMemCache = LruCache<String, Chapter>(32)
+    private val bookLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+    private fun lockFor(bookId: String): Any = bookLocks.computeIfAbsent(bookId) { Any() }
 
     data class ChapterMeta(
         val title: String = "",
@@ -181,7 +184,7 @@ object BookCache {
      * 快速加载书籍元数据（不含章节正文），耗时通常 < 5 ms。
      * 若命中旧版 v16 整本 JSON 缓存，会自动无痛迁移到 v17 索引二进制格式。
      */
-    fun loadMeta(context: Context, book: Book): BookMeta? {
+    fun loadMeta(@Suppress("UNUSED_PARAMETER") context: Context, book: Book): BookMeta? {
         metaMemCache.get(book.id)?.let { return it }
 
         val mFile = metaFile(book.id)
@@ -198,32 +201,37 @@ object BookCache {
             }
         }
 
-        // Migrate legacy v16 cache transparently so existing books stay fast without re-parsing EPUB/TXT.
+        // Migrate legacy v16 cache transparently under a per-book lock so concurrent warmup & reader never race.
         val legacy = legacyMetaFile(book.id)
         if (legacy.isFile && legacy.length() > 0L) {
-            val old = runCatching {
-                gson.fromJson(legacy.readText(), CachedBook::class.java)
-            }.getOrNull()
-            if (old != null && old.version == LEGACY_VERSION &&
-                (old.chapters.isNotEmpty() || book.format == BookFormat.PDF || book.format == BookFormat.COMIC)
-            ) {
-                val cover = book.coverPath?.let { File(it) }?.takeIf { it.isFile }
-                val parsed = ParsedBook(
-                    title = old.title,
-                    author = old.author,
-                    chapters = old.chapters,
-                    toc = old.toc,
-                    charCount = old.charCount,
-                    wordCount = old.wordCount,
-                    pageCount = old.pageCount,
-                    coverFile = cover,
-                    language = old.language,
-                    tocGenerated = old.tocGenerated
-                )
-                val migrated = saveAndReturnMeta(book, parsed)
-                runCatching { legacy.delete() }
-                runCatching { htmlFile(book.id).delete() }
-                return migrated
+            synchronized(lockFor(book.id)) {
+                metaMemCache.get(book.id)?.let { return it }
+                if (legacy.isFile && legacy.length() > 0L) {
+                    val old = runCatching {
+                        gson.fromJson(legacy.readText(), CachedBook::class.java)
+                    }.getOrNull()
+                    if (old != null && old.version == LEGACY_VERSION &&
+                        (old.chapters.isNotEmpty() || book.format == BookFormat.PDF || book.format == BookFormat.COMIC)
+                    ) {
+                        val cover = book.coverPath?.let { File(it) }?.takeIf { it.isFile }
+                        val parsed = ParsedBook(
+                            title = old.title,
+                            author = old.author,
+                            chapters = old.chapters,
+                            toc = old.toc,
+                            charCount = old.charCount,
+                            wordCount = old.wordCount,
+                            pageCount = old.pageCount,
+                            coverFile = cover,
+                            language = old.language,
+                            tocGenerated = old.tocGenerated
+                        )
+                        val migrated = saveAndReturnMeta(book, parsed)
+                        runCatching { legacy.delete() }
+                        runCatching { htmlFile(book.id).delete() }
+                        return migrated
+                    }
+                }
             }
         }
         return null
@@ -251,7 +259,8 @@ object BookCache {
 
         val cm = m.chapters.getOrNull(index) ?: return null
         val bin = chaptersFile(bookId)
-        if (!bin.isFile || cm.length <= 0) {
+        if (!bin.isFile) return null
+        if (cm.length <= 0) {
             return Chapter(cm.title, "", "", cm.href, cm.anchor)
         }
         return runCatching {
@@ -361,11 +370,11 @@ object BookCache {
         )
     }
 
-    fun save(context: Context, book: Book, parsed: ParsedBook) {
+    fun save(@Suppress("UNUSED_PARAMETER") context: Context, book: Book, parsed: ParsedBook) {
         saveAndReturnMeta(book, parsed)
     }
 
-    fun saveAndReturnMeta(book: Book, parsed: ParsedBook): BookMeta {
+    fun saveAndReturnMeta(book: Book, parsed: ParsedBook): BookMeta = synchronized(lockFor(book.id)) {
         evict(book.id)
         val chapterMetas = ArrayList<ChapterMeta>(parsed.chapters.size)
         if (parsed.chapters.isNotEmpty()) {
@@ -373,30 +382,32 @@ object BookCache {
             binFile.parentFile?.mkdirs()
             val tmpBin = File(binFile.parentFile, binFile.name + ".tmp")
             var offset = 0L
-            DataOutputStream(BufferedOutputStream(FileOutputStream(tmpBin), 64 * 1024)).use { dos ->
-                for ((index, ch) in parsed.chapters.withIndex()) {
-                    val htmlBytes = ch.html.toByteArray(Charsets.UTF_8)
-                    val textBytes = ch.text.toByteArray(Charsets.UTF_8)
-                    val recordLen = 4 + htmlBytes.size + 4 + textBytes.size
-                    dos.writeInt(htmlBytes.size)
-                    dos.write(htmlBytes)
-                    dos.writeInt(textBytes.size)
-                    dos.write(textBytes)
-                    chapterMetas.add(
-                        ChapterMeta(
-                            title = ch.title,
-                            href = ch.href,
-                            anchor = ch.anchor,
-                            textLength = ch.text.length,
-                            offset = offset,
-                            length = recordLen
+            FileOutputStream(tmpBin).use { fos ->
+                DataOutputStream(BufferedOutputStream(fos, 64 * 1024)).use { dos ->
+                    for ((index, ch) in parsed.chapters.withIndex()) {
+                        val htmlBytes = ch.html.toByteArray(Charsets.UTF_8)
+                        val textBytes = ch.text.toByteArray(Charsets.UTF_8)
+                        val recordLen = 4 + htmlBytes.size + 4 + textBytes.size
+                        dos.writeInt(htmlBytes.size)
+                        dos.write(htmlBytes)
+                        dos.writeInt(textBytes.size)
+                        dos.write(textBytes)
+                        chapterMetas.add(
+                            ChapterMeta(
+                                title = ch.title,
+                                href = ch.href,
+                                anchor = ch.anchor,
+                                textLength = ch.text.length,
+                                offset = offset,
+                                length = recordLen
+                            )
                         )
-                    )
-                    offset += recordLen
-                    if (index < 3) chapterMemCache.put("${book.id}:$index", ch)
+                        offset += recordLen
+                        if (index < 3) chapterMemCache.put("${book.id}:$index", ch)
+                    }
+                    dos.flush()
                 }
             }
-            if (binFile.exists()) binFile.delete()
             if (!tmpBin.renameTo(binFile)) {
                 tmpBin.copyTo(binFile, overwrite = true)
                 tmpBin.delete()
@@ -416,7 +427,7 @@ object BookCache {
         )
         writeText(metaFile(book.id), gson.toJson(meta))
         metaMemCache.put(book.id, meta)
-        return meta
+        meta
     }
 
     fun ensureHtml(context: Context, book: Book, parsed: ParsedBook): Boolean {
@@ -432,13 +443,6 @@ object BookCache {
     }
 
     private fun writeText(file: File, text: String) {
-        file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(text)
-        if (file.exists()) file.delete()
-        if (!tmp.renameTo(file)) {
-            file.writeText(tmp.readText())
-            tmp.delete()
-        }
+        Store.writeTextAtomic(file, text)
     }
 }

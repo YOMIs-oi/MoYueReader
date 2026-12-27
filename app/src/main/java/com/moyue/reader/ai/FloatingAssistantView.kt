@@ -17,6 +17,7 @@ import androidx.lifecycle.lifecycleScope
 import com.moyue.reader.R
 import com.moyue.reader.SettingsActivity
 import com.moyue.reader.databinding.ViewFloatingAssistantBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -109,7 +110,7 @@ class FloatingAssistantView(
         binding.assistantProgress.visibility = View.GONE
     }
 
-    private fun request() {
+    private fun request(isFollowUp: Boolean = false) {
         val key = DeepSeekClient.apiKey(activity)
         if (key.isBlank()) {
             showFallback()
@@ -119,10 +120,9 @@ class FloatingAssistantView(
         binding.assistantProgress.visibility = View.VISIBLE
         binding.assistantSend.isEnabled = false
         val snapshot = messages.toList()
-        job = activity.lifecycleScope.launch {
-            runCatching {
-                DeepSeekClient.chat(activity, key, snapshot)
-            }.onSuccess { answer ->
+        val currentJob = activity.lifecycleScope.launch {
+            try {
+                val answer = DeepSeekClient.chat(activity, key, snapshot)
                 lastAnswer = answer
                 messages.add("assistant" to answer)
                 if (transcript.isNotEmpty() && !transcript.endsWith("\n")) transcript.append("\n")
@@ -131,7 +131,13 @@ class FloatingAssistantView(
                 binding.assistantProgress.visibility = View.GONE
                 binding.assistantSend.isEnabled = true
                 scrollBottom()
-            }.onFailure { error ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Exception) {
+                // Roll back the failed trailing user message so retries never send consecutive user turns.
+                if (isFollowUp && messages.lastOrNull()?.first == "user") {
+                    messages.removeAt(messages.lastIndex)
+                }
                 val errMsg = activity.getString(R.string.deepseek_error, error.message ?: "未知错误")
                 if (transcript.isNotEmpty()) {
                     binding.assistantAnswer.text = transcript.toString() + "\n" + errMsg
@@ -143,6 +149,7 @@ class FloatingAssistantView(
                 if (DeepSeekClient.apiKey(activity).isBlank()) showFallback()
             }
         }
+        job = currentJob
     }
 
     private fun sendFollowUp() {
@@ -158,7 +165,7 @@ class FloatingAssistantView(
         transcript.append("—— 追问 ——\n").append(question).append("\n\n")
         binding.assistantAnswer.text = transcript.toString() + activity.getString(R.string.thinking)
         scrollBottom()
-        request()
+        request(isFollowUp = true)
     }
 
     private fun scrollBottom() {
@@ -232,10 +239,12 @@ class FloatingAssistantView(
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val maxW = (parent.width - params.leftMargin).coerceAtLeast(dp(220))
-                    val maxH = (parent.height - params.topMargin).coerceAtLeast(dp(220))
-                    params.width = (startW + (event.rawX - downX).toInt()).coerceIn(dp(240), maxW)
-                    params.height = (startH + (event.rawY - downY).toInt()).coerceIn(dp(240), maxH)
+                    val minW = dp(220)
+                    val minH = dp(220)
+                    val maxW = (parent.width - params.leftMargin).coerceAtLeast(minW)
+                    val maxH = (parent.height - params.topMargin).coerceAtLeast(minH)
+                    params.width = (startW + (event.rawX - downX).toInt()).coerceIn(minW, maxW)
+                    params.height = (startH + (event.rawY - downY).toInt()).coerceIn(minH, maxH)
                     binding.root.layoutParams = params
                     true
                 }

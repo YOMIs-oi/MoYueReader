@@ -24,6 +24,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.documentfile.provider.DocumentFile
 import androidx.core.content.ContextCompat
@@ -55,6 +56,7 @@ import java.io.File
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var adapter: LibraryAdapter
+    private val shelfViewModel: com.moyue.reader.ui.MainShelfViewModel by viewModels()
     private var selectedFolder: String = ALL
     private var query: String = ""
     private var lastChipsSignature: String = ""
@@ -85,6 +87,17 @@ class MainActivity : AppCompatActivity() {
 
     private val backupImportLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importBackup(uri)
+    }
+
+    private var coverEditBook: Book? = null
+    private val coverPickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val book = coverEditBook
+        coverEditBook = null
+        if (uri != null && book != null) replaceBookCover(book, uri)
+    }
+
+    private val allNotesExportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
+        if (uri != null) exportAllNotesToUri(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -190,7 +203,7 @@ class MainActivity : AppCompatActivity() {
             val result = runCatching {
                 val displayName = withContext(Dispatchers.IO) { Fmt.displayName(this@MainActivity, uri) }
                 val size = withContext(Dispatchers.IO) { Fmt.sizeOf(this@MainActivity, uri) }
-                val existing = Store.library().books.firstOrNull {
+                val existing = Store.allBooks().firstOrNull {
                     it.importedFileName == displayName && (size <= 0 || it.sizeBytes == size)
                 }
                 existing ?: try {
@@ -198,7 +211,7 @@ class MainActivity : AppCompatActivity() {
                         runOnUiThread { if (!isFinishing) progress.progressText.text = step }
                     }
                 } catch (dup: DuplicateBookException) {
-                    Store.library().books.firstOrNull { it.importedFileName == dup.name }
+                    Store.allBooks().firstOrNull { it.importedFileName == dup.name }
                         ?: throw dup
                 }
             }
@@ -226,7 +239,7 @@ class MainActivity : AppCompatActivity() {
     private fun warmLastBook() {
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
-                val book = Store.library().books.maxByOrNull { it.lastOpenedAt } ?: return@launch
+                val book = Store.allBooks().maxByOrNull { it.lastOpenedAt } ?: return@launch
                 val st = Store.state(book.id)
                 if (book.format == BookFormat.PDF || book.format == BookFormat.COMIC) return@launch
                 if (!File(book.filePath).isFile) return@launch
@@ -240,7 +253,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::adapter.isInitialized) reload()
+        if (::adapter.isInitialized) {
+            reload()
+            warmLastBook()
+        }
+    }
+
+    override fun onDestroy() {
+        importDialog?.dismiss()
+        importDialog = null
+        super.onDestroy()
     }
 
     private fun pickBooks() {
@@ -248,31 +270,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun reload() {
-        val books = Store.library().books
+        val snap = shelfViewModel.refresh(selectedFolder, query, ALL, NONE)
+        val books = snap.allBooks
         selectedIds.retainAll(books.map { it.id }.toSet())
         if (selectionMode && selectedIds.isEmpty()) selectionMode = false
         buildFolderChips(books)
 
-        val comparator: Comparator<Book> = when (Store.settings().shelfSort) {
-            "title" -> compareBy<Book> { it.title.lowercase() }
-            "added" -> compareByDescending<Book> { it.addedAt }
-            "progress" -> compareByDescending<Book> { it.readingPercent }.thenByDescending { it.lastOpenedAt }
-            else -> compareByDescending<Book> { it.lastOpenedAt }.thenByDescending { it.addedAt }
+        // Show Continue Reading card when viewing All Books without search or multi-select
+        val cb = snap.continueBook
+        if (cb != null && selectedFolder == ALL && query.isBlank() && !selectionMode) {
+            binding.continueCard.visibility = View.VISIBLE
+            binding.continueTitle.text = cb.title
+            binding.continueInitial.text = cb.title.take(1)
+            binding.continueInitial.setBackgroundColor(CoverUtil.placeholderColor(cb.id))
+            com.moyue.reader.ui.CoverLoader.load(cb.coverPath, binding.continueCover, binding.continueInitial)
+            binding.continueProgress.progress = cb.readingPercent.coerceIn(0, 100)
+            val todayText = if (snap.todayMinutes > 0) " · 今日已读 ${snap.todayMinutes} 分钟" else ""
+            binding.continueLabel.text = "继续阅读$todayText"
+            binding.continueMeta.text = "已读 ${cb.readingPercent}% · 第 ${cb.lastPage} 页"
+            binding.continueCard.setOnClickListener { openBook(cb) }
+        } else {
+            binding.continueCard.visibility = View.GONE
         }
-        val filtered = books.asSequence()
-            .filter { book ->
-                when (selectedFolder) {
-                    ALL -> true
-                    NONE -> book.folderId == null
-                    else -> book.folderId == selectedFolder
-                }
-            }
-            .filter { book ->
-                query.isBlank() || book.title.contains(query, true) ||
-                    book.author.contains(query, true) || book.importedFileName.contains(query, true)
-            }
-            .sortedWith(comparator)
-            .toList()
+
+        val filtered = snap.visibleBooks
         visibleBooks = filtered
         val folders = buildFolderItems(books)
         adapter.submit(folders, filtered, selectionMode, selectedIds)
@@ -652,8 +673,11 @@ class MainActivity : AppCompatActivity() {
         popup.menu.add(0, 8, 5, "外观模式（深色/浅色）")
         popup.menu.add(0, 9, 6, "备份阅读记录与笔记")
         popup.menu.add(0, 10, 7, "恢复阅读记录与笔记")
-        popup.menu.add(0, 2, 8, "DeepSeek 设置")
-        popup.menu.add(0, 3, 9, "关于墨阅")
+        popup.menu.add(0, 11, 8, "阅读统计")
+        popup.menu.add(0, 12, 9, "全部笔记汇总")
+        popup.menu.add(0, 13, 10, "局域网 Wi-Fi 传书")
+        popup.menu.add(0, 2, 11, "DeepSeek 设置")
+        popup.menu.add(0, 3, 12, "关于墨阅")
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> showCreateFolder(null)
@@ -671,6 +695,9 @@ class MainActivity : AppCompatActivity() {
                 8 -> showAppThemeDialog()
                 9 -> backupExportLauncher.launch("墨阅阅读备份.json")
                 10 -> backupImportLauncher.launch(arrayOf("application/json", "*/*"))
+                11 -> showReadingStats()
+                12 -> showAllNotes()
+                13 -> com.moyue.reader.ui.WifiTransferDialog.show(this) { reload() }
                 2 -> startActivity(Intent(this, SettingsActivity::class.java))
                 3 -> showAbout()
             }
@@ -716,7 +743,7 @@ class MainActivity : AppCompatActivity() {
             val ok = withContext(Dispatchers.IO) {
                 runCatching {
                     val json = Store.exportBackupJson()
-                    contentResolver.openOutputStream(uri)?.use { out ->
+                    contentResolver.openOutputStream(uri, "wt")?.use { out ->
                         out.write(json.toByteArray(Charsets.UTF_8))
                     } != null
                 }.getOrDefault(false)
@@ -729,8 +756,20 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val json = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                        ?: throw IllegalArgumentException("无法读取备份文件")
+                    val maxBytes = 16 * 1024 * 1024
+                    val json = contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) throw IllegalArgumentException("备份文件过大（超过 16 MB）")
+                            out.write(buf, 0, n)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    } ?: throw IllegalArgumentException("无法读取备份文件")
                     Store.restoreBackupJson(json)
                 }
             }
@@ -792,25 +831,143 @@ class MainActivity : AppCompatActivity() {
     private fun showBookMenu(book: Book, anchor: View) {
         val popup = PopupMenu(this, anchor)
         popup.menu.add(0, 1, 0, getString(R.string.move_to))
-        popup.menu.add(0, 2, 1, getString(R.string.rename))
-        popup.menu.add(0, 3, 2, getString(R.string.book_info))
-        popup.menu.add(0, 4, 3, getString(R.string.delete))
+        popup.menu.add(0, 2, 1, "编辑书名与作者")
+        popup.menu.add(0, 6, 2, "更换封面")
+        popup.menu.add(0, 3, 3, getString(R.string.book_info))
+        popup.menu.add(0, 5, 4, "重新解析本书缓存")
+        popup.menu.add(0, 4, 5, getString(R.string.delete))
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> showMoveDialog(book)
-                2 -> showInputDialog(getString(R.string.rename), book.title, "书名") { name ->
-                    if (name.isNotBlank()) {
-                        book.title = name.trim()
-                        Store.updateBook(book)
-                        reload()
-                    }
+                2 -> showEditBookMetaDialog(book)
+                6 -> {
+                    coverEditBook = book
+                    coverPickerLauncher.launch("image/*")
                 }
                 3 -> showBookInfo(book)
+                5 -> {
+                    Store.clearBookCacheOnly(book.id)
+                    toast("已清理《${book.title}》缓存，下次打开将重新解析")
+                }
                 4 -> confirmDelete(book)
             }
             true
         }
         popup.show()
+    }
+
+    private fun showEditBookMetaDialog(book: Book) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), 0)
+        }
+        val titleEdit = EditText(this).apply {
+            hint = "书名"
+            setText(book.title)
+            setSingleLine(true)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink))
+            setHintTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
+        }
+        val authorEdit = EditText(this).apply {
+            hint = "作者"
+            setText(book.author)
+            setSingleLine(true)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink))
+            setHintTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
+        }
+        container.addView(titleEdit)
+        container.addView(authorEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(10)
+        })
+        MaterialAlertDialogBuilder(this)
+            .setTitle("编辑书名与作者")
+            .setView(container)
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.save) { _, _ ->
+                val newTitle = titleEdit.text.toString().trim()
+                if (newTitle.isNotBlank()) book.title = newTitle
+                book.author = authorEdit.text.toString().trim().ifBlank { "未知作者" }
+                Store.updateBook(book)
+                reload()
+                toast("已更新书籍信息")
+            }
+            .show()
+    }
+
+    private fun replaceBookCover(book: Book, uri: Uri) {
+        lifecycleScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
+                    CoverUtil.saveCover(this@MainActivity, bytes, book.id)
+                }.getOrNull()
+            }
+            if (saved != null) {
+                com.moyue.reader.ui.CoverLoader.invalidate(book.coverPath)
+                com.moyue.reader.ui.CoverLoader.invalidate(saved.absolutePath)
+                book.coverPath = saved.absolutePath
+                Store.updateBook(book)
+                reload()
+                toast("封面已更换")
+            } else {
+                toast("无法读取所选图片")
+            }
+        }
+    }
+
+    private fun showAllNotes() {
+        com.moyue.reader.ui.AllNotesDialog.show(
+            activity = this,
+            onOpenBook = { book, note ->
+                if (!File(book.filePath).exists()) {
+                    toast("书籍文件已丢失")
+                    return@show
+                }
+                book.lastOpenedAt = System.currentTimeMillis()
+                Store.updateBook(book)
+                startActivity(
+                    Intent(this, ReaderActivity::class.java)
+                        .putExtra("bookId", book.id)
+                        .putExtra("jumpChapter", note.chapterIndex)
+                        .putExtra("jumpOffset", note.startOffset)
+                )
+            },
+            onExportAll = {
+                allNotesExportLauncher.launch("墨阅全部笔记.md")
+            }
+        )
+    }
+
+    private fun exportAllNotesToUri(uri: Uri) {
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val md = Store.exportAllNotesMarkdown()
+                    contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        out.write(md.toByteArray(Charsets.UTF_8))
+                    } != null
+                }.getOrDefault(false)
+            }
+            toast(if (ok) "全部笔记已导出" else "导出失败")
+        }
+    }
+
+    private fun showReadingStats() {
+        val s = Store.readingSummary()
+        val todayMin = s.todaySeconds / 60L
+        val totalHrs = s.totalSeconds / 3600.0
+        val msg = buildString {
+            appendLine("今日阅读：$todayMin 分钟")
+            appendLine("累计阅读：${String.format(java.util.Locale.getDefault(), "%.1f", totalHrs)} 小时")
+            appendLine("连续阅读：${s.streakDays} 天")
+            appendLine("藏书数量：${s.totalBooks} 本")
+            append("已读完：${s.finishedBooks} 本")
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("阅读统计")
+            .setMessage(msg)
+            .setPositiveButton(R.string.close, null)
+            .show()
     }
 
     private fun showMoveDialog(book: Book) {
@@ -992,57 +1149,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showBookInfo(book: Book) {
-        val info = DialogBookInfoBinding.inflate(layoutInflater)
-        info.infoTitle.text = book.title
-        info.infoAuthor.text = book.author
-        info.infoFormat.text = book.format.label
-        info.infoInitial.text = book.title.take(1)
-        info.infoInitial.setBackgroundColor(CoverUtil.placeholderColor(book.id))
-        if (book.coverPath != null) {
-            info.infoInitial.visibility = View.GONE
-            com.moyue.reader.ui.CoverLoader.load(book.coverPath, info.infoCover)
-        } else {
-            info.infoInitial.visibility = View.VISIBLE
-        }
-        val rows = listOf(
-            "文件大小" to Fmt.bytes(book.sizeBytes),
-            "字数" to (if (book.wordCount > 0) Fmt.number(book.wordCount) else "—"),
-            "字符数" to (if (book.charCount > 0) Fmt.number(book.charCount) else "—"),
-            "章节" to (if (book.chapterCount > 0) "${book.chapterCount}" else "—"),
-            "页数" to (if (book.pageCount > 0) "${book.pageCount}" else "—"),
-            "导入时间" to Fmt.date(book.addedAt),
-            "最近阅读" to Fmt.date(book.lastOpenedAt),
-            "阅读进度" to "${book.readingPercent}% · 第 ${book.lastPage} 页"
-        )
-        for ((label, value) in rows) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(9), 0, dp(9))
-            }
-            val l = TextView(this).apply {
-                text = label
-                textSize = 13f
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
-            }
-            val v = TextView(this).apply {
-                text = value
-                textSize = 13f
-                gravity = Gravity.END
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink))
-            }
-            row.addView(l, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            info.infoRows.addView(row)
-        }
-        MaterialAlertDialogBuilder(this)
-            .setView(info.root)
-            .setPositiveButton(R.string.close, null)
-            .show()
+        com.moyue.reader.ui.BookInfoDialog.show(this, book)
     }
 
     private fun showAbout() {
         MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.about)
+            .setTitle("${getString(R.string.about)}  v${BuildConfig.VERSION_NAME}")
             .setMessage(getString(R.string.about_text) + "\n\nMade by LinJC with deepseek HARNESS")
             .setPositiveButton(R.string.close, null)
             .show()
@@ -1087,6 +1199,7 @@ class MainActivity : AppCompatActivity() {
             }
             importDialog?.dismiss()
             importDialog = null
+            if (isFinishing || isDestroyed) return@launch
             result.onSuccess { r ->
                 Store.prefs().edit().putString("last_folder_name", r.folderName).apply()
                 reload()
@@ -1152,6 +1265,7 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 importDialog?.dismiss()
                 importDialog = null
+                if (isFinishing || isDestroyed) return@withContext
                 reload()
                 if (success > 0) toast(getString(R.string.import_done, success))
                 if (errors.isNotEmpty()) {

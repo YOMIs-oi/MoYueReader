@@ -38,7 +38,7 @@ object DeepSeekClient {
                 appendLine(question)
             }
         }
-        chat(context, key, listOf("role" to "user", "content" to prompt))
+        chat(context, key, listOf("user" to prompt))
     }
 
     suspend fun chat(
@@ -112,8 +112,10 @@ object DeepSeekClient {
     }
 
     private fun parseError(root: JSONObject): String {
-        return root.optJSONObject("error")?.optString("message")
-            ?: root.optString("message")
-            ?: "请求失败"
+        val errMsg = root.optJSONObject("error")?.optString("message").orEmpty()
+        if (errMsg.isNotBlank()) return errMsg
+        val topMsg = root.optString("message").orEmpty()
+        if (topMsg.isNotBlank()) return topMsg
+        return "请求失败"
     }
 }

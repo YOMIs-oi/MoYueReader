@@ -19,10 +19,14 @@ class ComicPageView @JvmOverloads constructor(
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "moyue-comic-decode").apply { isDaemon = true }
     }
+    private val sourceLock = Any()
     private val generation = AtomicInteger(0)
+    @Volatile
+    private var released = false
     private val pageCache = object : LruCache<Int, Bitmap>(32 * 1024 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount
     }
+    @Volatile
     private var source: ComicSource? = null
     private var pageIndex = 0
     var pageCount: Int = 0
@@ -30,6 +34,11 @@ class ComicPageView @JvmOverloads constructor(
     var onPageChanged: ((Int) -> Unit)? = null
     var onPageError: ((String) -> Unit)? = null
     var pageBackground: Int = Color.BLACK
+        set(value) {
+            field = value
+            canvasColor = value
+            invalidate()
+        }
 
     init {
         fitMode = FitMode.WIDTH
@@ -44,12 +53,14 @@ class ComicPageView @JvmOverloads constructor(
         onOpened: (Int) -> Unit,
         onError: (String) -> Unit
     ) {
+        if (released) return
         close()
         val gen = generation.incrementAndGet()
         executor.execute {
+            if (released || generation.get() != gen) return@execute
             val opened = runCatching { ComicSource(file) }
             opened.onSuccess { src ->
-                if (generation.get() != gen) {
+                if (released || generation.get() != gen) {
                     runCatching { src.close() }
                     return@onSuccess
                 }
@@ -60,14 +71,16 @@ class ComicPageView @JvmOverloads constructor(
                     return@onSuccess
                 }
                 val startPage = initialPage.coerceIn(0, count - 1)
-                val firstBmp = decodePage(src, startPage)
-                if (firstBmp != null) pageCache.put(startPage, firstBmp)
+                val firstBmp = decodePage(src, startPage, gen)
+                if (firstBmp != null && !released && generation.get() == gen) {
+                    pageCache.put(startPage, firstBmp)
+                }
                 post {
-                    if (generation.get() != gen) {
+                    if (released || generation.get() != gen) {
                         runCatching { src.close() }
                         return@post
                     }
-                    source = src
+                    synchronized(sourceLock) { source = src }
                     pageCount = count
                     pageIndex = startPage
                     setImageBitmap(firstBmp)
@@ -75,13 +88,13 @@ class ComicPageView @JvmOverloads constructor(
                     onOpened(count)
                     onPageChanged?.invoke(startPage)
                 }
-                if (generation.get() == gen) {
+                if (!released && generation.get() == gen) {
                     prefetchSync(src, startPage + 1, gen)
                     prefetchSync(src, startPage - 1, gen)
                 }
             }.onFailure { err ->
                 post {
-                    if (generation.get() == gen) {
+                    if (!released && generation.get() == gen) {
                         onError(err.message ?: "漫画无法打开")
                     }
                 }
@@ -98,9 +111,12 @@ class ComicPageView @JvmOverloads constructor(
 
     fun currentPage(): Int = pageIndex
 
-    private fun decodePage(src: ComicSource, index: Int): Bitmap? {
+    private fun decodePage(src: ComicSource, index: Int, gen: Int): Bitmap? {
         return runCatching {
-            val bytes = src.open(index)?.use { it.readBytes() } ?: return@runCatching null
+            val bytes = synchronized(sourceLock) {
+                if (released || generation.get() != gen) return null
+                src.open(index)?.use { it.readBytes() }
+            } ?: return@runCatching null
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             if (opts.outWidth <= 0 || opts.outHeight <= 0) return@runCatching null
@@ -114,7 +130,9 @@ class ComicPageView @JvmOverloads constructor(
                 }
             )
         }.getOrElse {
-            onPageError?.invoke(it.message ?: "页面图片无法解码")
+            if (!released && generation.get() == gen) {
+                onPageError?.invoke(it.message ?: "页面图片无法解码")
+            }
             null
         }
     }
@@ -134,15 +152,20 @@ class ComicPageView @JvmOverloads constructor(
         }
         val generationAtRequest = generation.incrementAndGet()
         executor.execute {
-            if (generation.get() != generationAtRequest) return@execute
-            val bitmap = decodePage(src, index)
-            if (bitmap != null) pageCache.put(index, bitmap)
+            if (released || generation.get() != generationAtRequest) return@execute
+            val bitmap = decodePage(src, index, generationAtRequest)
+            if (bitmap != null && !released && generation.get() == generationAtRequest) {
+                pageCache.put(index, bitmap)
+            } else if (bitmap != null) {
+                bitmap.recycle()
+                return@execute
+            }
             post {
-                if (generation.get() != generationAtRequest) return@post
+                if (released || generation.get() != generationAtRequest) return@post
                 setImageBitmap(bitmap)
                 canvasColor = pageBackground
             }
-            if (bitmap != null && generation.get() == generationAtRequest) {
+            if (bitmap != null && !released && generation.get() == generationAtRequest) {
                 prefetchSync(src, index + 1, generationAtRequest)
                 prefetchSync(src, index - 1, generationAtRequest)
             }
@@ -150,10 +173,13 @@ class ComicPageView @JvmOverloads constructor(
     }
 
     private fun prefetchSync(src: ComicSource, next: Int, gen: Int) {
-        if (next !in 0 until src.pageCount || pageCache.get(next) != null) return
+        if (released || next !in 0 until src.pageCount || pageCache.get(next) != null) return
         if (generation.get() != gen) return
-        val bmp = decodePage(src, next)
-        if (bmp != null) pageCache.put(next, bmp)
+        val bmp = decodePage(src, next, gen)
+        if (bmp != null) {
+            if (!released && generation.get() == gen) pageCache.put(next, bmp)
+            else bmp.recycle()
+        }
     }
 
     fun snapshot(): Bitmap? {
@@ -164,15 +190,34 @@ class ComicPageView @JvmOverloads constructor(
 
     fun close() {
         generation.incrementAndGet()
-        runCatching { source?.close() }
-        source = null
+        val old = synchronized(sourceLock) {
+            val s = source
+            source = null
+            s
+        }
         pageCount = 0
         clearImage()
         pageCache.evictAll()
+        if (old != null) {
+            if (!executor.isShutdown) {
+                executor.execute {
+                    synchronized(sourceLock) { runCatching { old.close() } }
+                }
+            } else {
+                synchronized(sourceLock) { runCatching { old.close() } }
+            }
+        }
+    }
+
+    fun release() {
+        if (released) return
+        released = true
+        close()
+        executor.shutdown()
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        close()
+        release()
     }
 }

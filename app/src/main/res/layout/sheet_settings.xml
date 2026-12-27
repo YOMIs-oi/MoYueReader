@@ -329,6 +329,73 @@
                 android:textColor="@color/ink"
                 android:textSize="13sp" />
 
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/indentSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="44dp"
+                android:text="首行缩进两格"
+                android:textColor="@color/ink"
+                android:textSize="13sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="段间距"
+                    android:textColor="@color/ink_soft"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/paragraphSpacingValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/muted"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <SeekBar
+                android:id="@+id/paragraphSpacingSeek"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="180"
+                android:progressTint="@color/accent"
+                android:thumbTint="@color/accent" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/scrollModeSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="44dp"
+                android:text="上下连续滚动模式"
+                android:textColor="@color/ink"
+                android:textSize="13sp" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/scrollChapterNavSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="44dp"
+                android:text="滚动模式显示章末切章按钮"
+                android:textColor="@color/ink"
+                android:textSize="13sp" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/nativeTxtSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="44dp"
+                android:text="TXT 原生极速排版引擎（更省电）"
+                android:textColor="@color/ink"
+                android:textSize="13sp" />
+
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"
@@ -383,6 +450,24 @@
                 android:layout_marginTop="4dp"
                 android:minHeight="46dp"
                 android:text="@string/swipe_page_turn"
+                android:textColor="@color/ink"
+                android:textSize="13sp" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/edgeBrightnessSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="44dp"
+                android:text="左缘上下滑动调节亮度"
+                android:textColor="@color/ink"
+                android:textSize="13sp" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/pinchFontSizeSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="44dp"
+                android:text="双指捏合调节字号"
                 android:textColor="@color/ink"
                 android:textSize="13sp" />
 

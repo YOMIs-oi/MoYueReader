@@ -14,7 +14,6 @@
     <string name="menu_toc">目录</string>
     <string name="menu_appearance">界面</string>
     <string name="menu_settings">设置</string>
-    <string name="menu_tts">朗读</string>
     <string name="note">笔记</string>
     <string name="bookmark">书签</string>
     <string name="book_info">书籍信息</string>
@@ -93,7 +92,6 @@
     <string name="folder_import_done">文件夹导入完成：新增 %1$d 本，跳过 %2$d 本</string>
     <string name="folder_no_books">这个文件夹里没有找到可导入的书籍</string>
     <string name="folder_permission_lost">文件夹访问权限已失效，请重新选择</string>
-    <string name="comic_tts_unsupported">漫画暂时不支持朗读</string>
     <string name="comic_search_unsupported">漫画没有可搜索的文字</string>
     <string name="comic_open_failed">漫画文件无法打开，请确认是 CBZ/CBR/ZIP 漫画</string>
     <string name="font_family">字体</string>
@@ -108,16 +106,9 @@
     <string name="tap_zones">九宫格点击区域</string>
     <string name="tap_zones_hint">点击格子切换动作。左列默认上一页，右列下一页，中间呼出菜单。</string>
     <string name="preview_zones">预览九宫格</string>
-    <string name="tts_speed">朗读速度</string>
-    <string name="tts_play">开始朗读</string>
-    <string name="tts_pause">暂停</string>
-    <string name="tts_resume">继续</string>
-    <string name="tts_stop">停止</string>
-    <string name="tts_finished">朗读完毕</string>
-    <string name="tts_unavailable">手机上没有可用的朗读引擎</string>
     <string name="page_animation">翻页动画</string>
     <string name="swipe_page_turn">左右滑动翻页</string>
-    <string name="volume_key_page_turn">音量键翻页（朗读时自动恢复调音量）</string>
+    <string name="volume_key_page_turn">音量键翻页</string>
     <string name="keep_screen_on">阅读时保持亮屏</string>
     <string name="info_format">格式</string>
     <string name="info_size">文件大小</string>
