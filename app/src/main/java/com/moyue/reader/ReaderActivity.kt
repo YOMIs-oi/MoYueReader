@@ -1,12 +1,10 @@
 package com.moyue.reader
 
 import android.annotation.SuppressLint
-import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -14,7 +12,6 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
-import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -83,8 +80,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -127,8 +122,6 @@ class ReaderActivity : AppCompatActivity() {
 
     private var barsVisible = true
     private var seekDragging = false
-    private var batteryLevel = -1
-    private var footerReceiverRegistered = false
     private var lastSystemBarTop = 0
     private var lastSystemBarBottom = 0
     private var lastCutoutTop = 0
@@ -161,27 +154,12 @@ class ReaderActivity : AppCompatActivity() {
     private var loadTimeoutRunnable: Runnable? = null
     private var zoneOverlay: View? = null
 
-    private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
-
     private val fontPickerLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importCustomFont(uri)
     }
 
     private val exportNotesLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
         if (uri != null) exportNotesToUri(uri)
-    }
-
-    private val footerReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_BATTERY_CHANGED) {
-                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
-                if (level >= 0 && scale > 0) {
-                    batteryLevel = (level * 100 / scale).coerceIn(0, 100)
-                }
-            }
-            updateFooterTimeAndBattery()
-        }
     }
 
     private data class JsChapterInfo(
@@ -216,9 +194,16 @@ class ReaderActivity : AppCompatActivity() {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
+        window.clearFlags(
+            WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+        )
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.navigationBarDividerColor = Color.TRANSPARENT
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isStatusBarContrastEnforced = false
             window.isNavigationBarContrastEnforced = false
@@ -268,7 +253,6 @@ class ReaderActivity : AppCompatActivity() {
             binding.nextChapterBtn.text = "下10页"
         }
 
-        registerFooterReceiver()
         applyWindowTheme()
         applyBrightness()
         applyKeepScreen()
@@ -351,8 +335,12 @@ class ReaderActivity : AppCompatActivity() {
         ViewCompat.setOnApplyWindowInsetsListener(binding.readerRoot) { _, windowInsets ->
             val sysBars = windowInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())
             val cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout())
-            lastSystemBarTop = sysBars.top
-            lastSystemBarBottom = sysBars.bottom
+            if (sysBars.top > 0 || !settings.hideSystemBars) {
+                lastSystemBarTop = sysBars.top
+            }
+            if (sysBars.bottom > 0 || !settings.hideSystemBars) {
+                lastSystemBarBottom = sysBars.bottom
+            }
             lastCutoutTop = cutout.top
             lastCutoutBottom = cutout.bottom
             lastCutoutLeft = cutout.left
@@ -365,19 +353,28 @@ class ReaderActivity : AppCompatActivity() {
 
     private fun applyEdgeInsets() {
         if (!::binding.isInitialized) return
-        val topSafe = if (settings.hideSystemBars) lastCutoutTop else maxOf(lastSystemBarTop, lastCutoutTop)
-        val bottomSafe = if (settings.hideSystemBars) lastCutoutBottom else maxOf(lastSystemBarBottom, lastCutoutBottom)
         val leftSafe = lastCutoutLeft
         val rightSafe = lastCutoutRight
 
-        val contentBottom = bottomSafe + dp(24)
+        // 正文排版区始终使用稳定的系统栏/刘海安全区高度，切换「隐藏状态栏与导航栏」时不改变正文容器高度，
+        // 避免触发重新分页导致页码跳动。
+        val stableTopSafe = maxOf(lastSystemBarTop, lastCutoutTop)
+        val stableNavBottom = maxOf(lastSystemBarBottom, lastCutoutBottom)
+        // 隐藏导航栏时底部信息栏略微上移，避免紧贴屏幕底边；显示导航栏时紧贴导航栏安全区上方。
+        val hiddenFooterBottom = maxOf(lastCutoutBottom, stableNavBottom / 2, dp(14))
+        val footerBottom = if (settings.hideSystemBars) hiddenFooterBottom else stableNavBottom
+        val contentBottom = maxOf(stableNavBottom, hiddenFooterBottom) + dp(34)
+
         if (binding.contentContainer.paddingLeft != leftSafe ||
-            binding.contentContainer.paddingTop != topSafe ||
+            binding.contentContainer.paddingTop != stableTopSafe ||
             binding.contentContainer.paddingRight != rightSafe ||
             binding.contentContainer.paddingBottom != contentBottom
         ) {
-            binding.contentContainer.setPadding(leftSafe, topSafe, rightSafe, contentBottom)
+            binding.contentContainer.setPadding(leftSafe, stableTopSafe, rightSafe, contentBottom)
         }
+
+        val topSafe = if (settings.hideSystemBars) lastCutoutTop else stableTopSafe
+        val bottomSafe = if (settings.hideSystemBars) lastCutoutBottom else stableNavBottom
 
         (binding.topBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
             if (lp.topMargin != topSafe) {
@@ -412,15 +409,15 @@ class ReaderActivity : AppCompatActivity() {
         }
 
         (binding.footerBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            if (lp.bottomMargin != bottomSafe) {
-                lp.bottomMargin = bottomSafe
+            if (lp.bottomMargin != footerBottom) {
+                lp.bottomMargin = footerBottom
                 binding.footerBar.layoutParams = lp
             }
         }
         val footerStart = dp(16) + leftSafe
         val footerEnd = dp(16) + rightSafe
         if (binding.footerBar.paddingLeft != footerStart || binding.footerBar.paddingRight != footerEnd) {
-            binding.footerBar.setPadding(footerStart, 0, footerEnd, 0)
+            binding.footerBar.setPadding(footerStart, dp(2), footerEnd, dp(2))
         }
 
         (binding.seekPreviewChip.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
@@ -1016,29 +1013,12 @@ class ReaderActivity : AppCompatActivity() {
         })
     }
 
-    private fun registerFooterReceiver() {
-        if (footerReceiverRegistered) return
-        footerReceiverRegistered = true
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_TIME_TICK)
-            addAction(Intent.ACTION_BATTERY_CHANGED)
-        }
-        val sticky = runCatching { registerReceiver(footerReceiver, filter) }.getOrNull()
-        if (sticky != null) {
-            val level = sticky.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale = sticky.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
-            if (level >= 0 && scale > 0) batteryLevel = (level * 100 / scale).coerceIn(0, 100)
-        }
-        updateFooterTimeAndBattery()
-    }
-
-    private fun updateFooterTimeAndBattery() {
+    private fun updateFooterChapterTitle() {
         if (!::binding.isInitialized) return
-        binding.footerTime.text = timeFormat.format(Date())
-        binding.footerBattery.text = if (batteryLevel >= 0) "${batteryLevel}%" else ""
-        val showExtra = settings.showFooterInfo
-        binding.footerTime.visibility = if (showExtra) View.VISIBLE else View.INVISIBLE
-        binding.footerBattery.visibility = if (showExtra) View.VISIBLE else View.INVISIBLE
+        val title = chapterName.trim().ifBlank { book.title }
+        binding.footerChapterTitle.text = title
+        binding.footerChapterTitle.visibility =
+            if (settings.showFooterInfo && title.isNotBlank()) View.VISIBLE else View.GONE
     }
 
     private fun loadCachedPagePreviewAsync() {
@@ -1369,8 +1349,29 @@ class ReaderActivity : AppCompatActivity() {
         } else {
             binding.pageIndicator.text = "${getString(R.string.page_indicator, currentPage + 1, totalPages, chapterPage, chapterPages)} · $pct%"
         }
-        updateFooterTimeAndBattery()
+        updateFooterChapterTitle()
         updatePdfNoteBadge()
+    }
+
+    private fun applyTransparentSystemBars(bg: Int, lightBg: Boolean) {
+        window.clearFlags(
+            WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+        )
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.navigationBarDividerColor = Color.TRANSPARENT
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        window.setBackgroundDrawable(ColorDrawable(bg))
+        val controller = WindowInsetsControllerCompat(window, binding.readerRoot)
+        controller.isAppearanceLightStatusBars = lightBg
+        controller.isAppearanceLightNavigationBars = lightBg
     }
 
     private fun applyWindowTheme() {
@@ -1394,12 +1395,7 @@ class ReaderActivity : AppCompatActivity() {
             GradientDrawable.Orientation.BOTTOM_TOP,
             intArrayOf(alpha(bg, 0xF2), Color.TRANSPARENT)
         )
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
-        window.setBackgroundDrawable(ColorDrawable(bg))
-        val controller = WindowInsetsControllerCompat(window, binding.readerRoot)
-        controller.isAppearanceLightStatusBars = lightBg
-        controller.isAppearanceLightNavigationBars = lightBg
+        applyTransparentSystemBars(bg, lightBg)
 
         val iconTint = android.content.res.ColorStateList.valueOf(fg)
         binding.backButton.imageTintList = iconTint
@@ -1410,8 +1406,7 @@ class ReaderActivity : AppCompatActivity() {
         val dim = alpha(fg, 0xB8)
         binding.prevChapterBtn.setTextColor(dim)
         binding.nextChapterBtn.setTextColor(dim)
-        binding.footerTime.setTextColor(alpha(fg, 0x99))
-        binding.footerBattery.setTextColor(alpha(fg, 0x99))
+        binding.footerChapterTitle.setTextColor(alpha(fg, 0x99))
         tintMenu(binding.menuToc, dim)
         tintMenu(binding.menuAppearance, dim)
         tintMenu(binding.menuSettings, dim)
@@ -1470,7 +1465,7 @@ class ReaderActivity : AppCompatActivity() {
         applyWindowTheme()
         applyBrightness()
         applyKeepScreen()
-        updateFooterTimeAndBattery()
+        updateFooterChapterTitle()
         if (applyWebStyle && !isPaged && ready) {
             val layoutSig = readerLayoutKey()
             if (layoutSig != lastWebLayoutSignature) {
@@ -1563,7 +1558,7 @@ class ReaderActivity : AppCompatActivity() {
             settings,
             isPdf = isPdf,
             onLive = { scheduleApplyStyle() },
-            onHideBarsChanged = { applySystemBars(relayout = true) },
+            onHideBarsChanged = { applySystemBars(relayout = false) },
             onSave = {
                 Store.saveSettings()
                 applyReaderSettings()
@@ -1595,7 +1590,7 @@ class ReaderActivity : AppCompatActivity() {
                     recreate()
                 } else {
                     applyReaderSettings()
-                    applySystemBars(relayout = true)
+                    applySystemBars(relayout = false)
                 }
             },
             onImportFont = {
@@ -2193,7 +2188,6 @@ class ReaderActivity : AppCompatActivity() {
             String.format(Locale.US, "%.2f", settings.paragraphSpacing),
             settings.readingMode,
             settings.imageScale,
-            if (settings.hideSystemBars) 1 else 0,
             w,
             h
         ).joinToString("|")
@@ -2243,14 +2237,19 @@ class ReaderActivity : AppCompatActivity() {
         if (!::binding.isInitialized) return
         applyBrightness()
         applyKeepScreen()
+        applyWindowTheme()
         applySystemBars(relayout = false)
-        updateFooterTimeAndBattery()
+        updateFooterChapterTitle()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && ::binding.isInitialized && !isFinishing && !isDestroyed && settings.hideSystemBars) {
-            applySystemBars(relayout = false)
+        if (hasFocus && ::binding.isInitialized && !isFinishing && !isDestroyed) {
+            val bg = Fmt.hexColor(settings.backgroundColor, Color.parseColor("#F4EAD6"))
+            applyTransparentSystemBars(bg, luminance(bg) > 0.55)
+            if (settings.hideSystemBars) {
+                applySystemBars(relayout = false)
+            }
         }
     }
 
@@ -2269,10 +2268,6 @@ class ReaderActivity : AppCompatActivity() {
         prefetchJob?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         cancelLoadTimeout()
-        if (footerReceiverRegistered) {
-            runCatching { unregisterReceiver(footerReceiver) }
-            footerReceiverRegistered = false
-        }
         tocSheet?.dismiss()
         tocSheet = null
         appearanceSheet?.dismiss()

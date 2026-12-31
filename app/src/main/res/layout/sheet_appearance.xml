@@ -193,7 +193,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:minHeight="44dp"
-        android:text="页脚显示时间与电量"
+        android:text="页脚显示本章标题"
         android:textColor="@color/ink"
         android:textSize="13sp" />
 

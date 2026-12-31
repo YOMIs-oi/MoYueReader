@@ -4,7 +4,7 @@
 
 > Made by LinJC with deepseek HARNESS
 
-最新版本：[`墨阅 1.8.0 PDF与TXT精修版 · GitHub Releases`](https://github.com/YOMIs-oi/MoYueReader/releases/latest)（**8.62 MB**，正式 R8 压缩轻量版）
+最新版本：[`墨阅 1.8.1 底部状态栏与导航栏精修版 · GitHub Releases`](https://github.com/YOMIs-oi/MoYueReader/releases/latest)（**8.63 MB**，正式 R8 压缩轻量版）
 
 ---
 
@@ -26,7 +26,7 @@
 
 ## 安装与覆盖更新
 
-1. 前往 [Releases](https://github.com/YOMIs-oi/MoYueReader/releases/latest) 下载 `墨阅-1.8.0-PDF与TXT精修版.apk`（8.62 MB）。
+1. 前往 [Releases](https://github.com/YOMIs-oi/MoYueReader/releases/latest) 下载 `墨阅-1.8.1-底部状态栏与导航栏精修版.apk`（8.63 MB）。
 2. 允许“安装未知应用”，点击安装（支持 Android 8.0+ / API 26–34）。
 3. 项目固定使用 `keystore/moyue.jks` 签名，递增 `versionCode` 即可直接覆盖更新，书架、分类、进度、书签与笔记完整保留。
 

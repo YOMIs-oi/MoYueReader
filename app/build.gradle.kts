@@ -11,8 +11,8 @@ android {
         applicationId = "com.moyue.reader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 89
-        versionName = "1.8.0"
+        versionCode = 90
+        versionName = "1.8.1"
         vectorDrawables { useSupportLibrary = true }
     }
 
